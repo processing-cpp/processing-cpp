@@ -210,6 +210,7 @@ def should_prune_dir(path):
     if len(parts) >= 1 and parts[0] in (".git", ".github"): return True
     # cache/<platform>-libprocessing ships now: CI builds it for every platform, and
     # download_all_artifacts replaces whatever was built locally before zipping
+    if parts[0] == "cache" and parts[-1].startswith("pch-"): return True
     return parts[-1] in LOCAL_ONLY_DIRS
 
 def should_skip_file(path):
@@ -217,7 +218,9 @@ def should_skip_file(path):
     parts = rel.split(os.sep)
     if len(parts) >= 1 and parts[0] in (".git", ".github"): return True
     name = parts[-1]
-    return name.startswith("hs_err_pid") or name.endswith(".pyc") or name == ".DS_Store"
+    # a precompiled header only works with the exact g++ that made it, so everyone's
+    # is made on their own computer (CppPch.java); shipping four was 114 MB for nothing
+    return name.startswith("hs_err_pid") or name.endswith((".pyc", ".gch")) or name in (".DS_Store", "source.txt")
 
 def build_zip(version):
     base = "CppMode"

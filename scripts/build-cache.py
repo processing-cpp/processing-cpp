@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Build precompiled Processing.o, Processing_defaults.o, and Processing.h.gch
+Build precompiled Processing.o and Processing_defaults.o
 for the current platform into cache/<platform>/.
 
 Run this on each target platform before creating a release.
@@ -57,9 +57,10 @@ print(f"Cache:    {cacheDir}")
 isMac = platform.system() == "Darwin"
 isWin = platform.system() == "Windows"
 
-# Conservative flags -- no -march=native, target baseline x86-64
-baseFlags = [gpp, "-std=c++2c", "-O2", "-x86-64" if not isMac else ""]
-baseFlags = [f for f in baseFlags if f]  # remove empty
+# the newest standard this g++ knows (c++2c needs g++ 14)
+STD = next((f"-std={v}" for v in ("c++2c", "c++23", "c++20", "c++17")
+            if subprocess.run([gpp, f"-std={v}", "-x", "c++", "-fsyntax-only", "-"],
+                              input="", capture_output=True, text=True).returncode == 0), "-std=c++17")
 
 includeFlags = ["-I", str(src)]
 if isMac:
@@ -88,31 +89,30 @@ if _sys.platform.startswith("linux") and _sh.which("pkg-config"):
 if not ftFlags:
     print("FreeType: not used (stb_truetype only)")
 
-# 1. Build Processing.h.gch
-pchOut = cacheDir / "Processing.h.gch"
-print(f"\nBuilding PCH...")
-run([gpp, "-std=c++2c", "-O2",
-     "-x", "c++-header",
-     *includeFlags, *defines,
-     str(procH), "-o", str(pchOut)],
-    f"Processing.h → {pchOut.name}")
-
-# 2. Build Processing.o
+# 1. Build Processing.o
 procO = cacheDir / "Processing.o"
 print(f"\nBuilding Processing.o...")
-run([gpp, "-std=c++2c", "-O2",
+run([gpp, STD, "-O2",
      *includeFlags, *defines, *ftFlags,
      "-c", str(procCpp), "-o", str(procO)],
     f"Processing.cpp → {procO.name}")
 
-# 3. Build Processing_defaults.o
+# 2. Build Processing_defaults.o
 defO = cacheDir / "Processing_defaults.o"
 if defCpp.exists():
     print(f"\nBuilding Processing_defaults.o...")
-    run([gpp, "-std=c++2c", "-O2",
+    run([gpp, STD, "-O2",
          *includeFlags, *defines,
          "-c", str(defCpp), "-o", str(defO)],
         f"Processing_defaults.cpp → {defO.name}")
+
+# What it was built from, so the mode builds it again after the source changes
+# (the same files in the same order as engineSource() in CppBuild.java)
+import hashlib
+sha = hashlib.sha1()
+for n in ("LibProcessingBackend.h", "Processing.cpp", "Processing.h", "ProcessingBackend.h", "Processing_defaults.cpp"):
+    if (src / n).exists(): sha.update((src / n).read_bytes())
+(cacheDir / "source.txt").write_text(sha.hexdigest() + "\n")
 
 print(f"\nDone. Cache files in {cacheDir}:")
 for f in sorted(cacheDir.iterdir()):

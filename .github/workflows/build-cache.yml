@@ -1,4 +1,4 @@
-name: Build precompiled cache (Processing.o + PCH)
+name: Build precompiled cache (Processing.o)
 
 on:
   workflow_dispatch:
@@ -43,8 +43,6 @@ jobs:
           DEFS="-DPROCESSING_HAS_STB_IMAGE -DPROCESSING_HAS_STB_TRUETYPE"
           INC="-I src -I glew-2.3.1/include"
 
-          echo "Building Processing.h.gch..."
-          g++ $CFLAGS $DEFS $INC -x c++-header src/Processing.h -o cache/linux-x64/Processing.h.gch
 
           echo "Building Processing.o..."
           g++ $CFLAGS $LFLAGS $DEFS $INC -c src/Processing.cpp -o cache/linux-x64/Processing.o
@@ -119,8 +117,6 @@ jobs:
           DEFS="-DPROCESSING_HAS_STB_IMAGE -DPROCESSING_HAS_STB_TRUETYPE"
           INC="-I src -I glew-2.3.1/include"
 
-          echo "Building Processing.h.gch..."
-          g++ $CFLAGS $DEFS $INC -x c++-header src/Processing.h -o cache/windows-x64/Processing.h.gch
 
           echo "Building Processing.o..."
           g++ $CFLAGS $LFLAGS $DEFS $INC -c src/Processing.cpp -o cache/windows-x64/Processing.o
@@ -179,8 +175,6 @@ jobs:
           g++ $FLAGS -Wno-error -c src/Processing.cpp -o cache/macos-arm64/Processing.o || echo "WARNING: Processing.o failed"
           echo "Building Processing_defaults.o..."
           g++ $FLAGS -Wno-error -c src/Processing_defaults.cpp -o cache/macos-arm64/Processing_defaults.o || echo "WARNING: defaults.o failed"
-          echo "Building PCH..."
-          g++ $FLAGS -x c++-header src/Processing.h -o cache/macos-arm64/Processing.h.gch || echo "WARNING: PCH failed"
 
           ls -lh cache/macos-arm64/
 
@@ -234,8 +228,6 @@ jobs:
           g++ $FLAGS -Wno-error -c src/Processing.cpp -o cache/macos-x64/Processing.o || echo "WARNING: Processing.o failed"
           echo "Building Processing_defaults.o..."
           g++ $FLAGS -Wno-error -c src/Processing_defaults.cpp -o cache/macos-x64/Processing_defaults.o || echo "WARNING: defaults.o failed"
-          echo "Building PCH..."
-          g++ $FLAGS -x c++-header src/Processing.h -o cache/macos-x64/Processing.h.gch || echo "WARNING: PCH failed"
 
           ls -lh cache/macos-x64/
 
