@@ -41,6 +41,7 @@ static inline void processing_image_scaled(uint64_t, uint64_t, float, float, flo
 template<class... A> inline uint64_t processing_background_image(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_begin_contour(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_begin_shape(A&&...) { return 0; }
+template<class... A> inline uint64_t processing_bezier_vertex(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_camera(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_check_error(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_clip(A&&...) { return 0; }
@@ -1030,6 +1031,10 @@ static bool g_lpClipOn = false, g_lpDepthOff = false;
 static float g_lpClip[4] = {0, 0, 0, 0}, g_lpClipPx[4] = {0, 0, 0, 0};  // cppmode-litclip: x1, y1, x2, y2 in sketch units and in screen pixels
 // cppmode-blend: clip() and hint(DISABLE_DEPTH_TEST) in effect
 static bool cppBlendsVertexColors() { return g_cppRendererKind == P2D || g_cppRendererKind == P3D; }
+#ifdef CPPMODE_BACKEND_LIBPROCESSING
+// Java's default renderer puts the corners of an outline in the middle of a pixel, so thin lines are sharp
+static void lpSnapOutlines() { cppmode_lp_set("processing_set_stroke_snapping", !cppBlendsVertexColors()); }
+#endif
 void PApplet::size(int w,int h){
     winWidth=w;winHeight=h;
     logicalW=w;logicalH=h;  // remember what the sketch requested
@@ -1092,6 +1097,7 @@ void PApplet::size(int w,int h,int renderer){
     // P3D gets libprocessing's 3D camera (Java's P3D defaults: 60 degree fov,
     // camera in front of the sketch). Without it, the 2D camera clips anything behind z = 0.
     if (defaultP3D && _backend) processing_mode_3d(_backend->graphics_id());
+    if (_backend) lpSnapOutlines();
 #endif
     size(w,h);
     // For P3D mode: set up depth test and apply default camera/perspective
@@ -2328,7 +2334,8 @@ static bool shapeTris(int kind, ::std::vector<ShapePt>& v, ShapeTris& t) {
 static float g_lpLast[3] = {0, 0, 0};
 static bool  g_lpHasLast = false;
 static ::std::vector<::std::array<float,3>> g_lpCurve;
-struct LpShapeVert { float x, y, z, r, g, b, a; float u = 0, v = 0; float nx = 0, ny = 0, nz = 0; bool hasN = false; int ring = 0; };
+struct LpShapeVert { float x, y, z, r, g, b, a; float u = 0, v = 0; float nx = 0, ny = 0, nz = 0; bool hasN = false; int ring = 0;
+    char curve = 0; float h[4] = {}; };  // 1: a point along a curve, 2: its end, with the curve's two handles
 // cppmode-api3: normal() for beginShape vertices; without one, a triangle gets its flat normal
 static float g_lpNormal[3] = {0, 0, 1};
 static bool  g_lpHasNormal = false;
@@ -2390,6 +2397,13 @@ static uint64_t lpGeoCached(const ::std::vector<float>& d, bool hasUV, const ::s
     else g_lpGeoCache[h] = {geo, g_lpFrameNo, d, hasUV};
     return geo;
 }
+// The points of g_lpShape from `first` on are one bezier curve with these handles
+static void lpMarkCurve(size_t first, float x1, float y1, float x2, float y2) {
+    if (g_lpShape.size() <= first) return;
+    for (size_t i = first; i + 1 < g_lpShape.size(); i++) g_lpShape[i].curve = 1;
+    auto& e = g_lpShape.back();
+    e.curve = 2; e.h[0] = x1; e.h[1] = y1; e.h[2] = x2; e.h[3] = y2;
+}
 static void lpShapeOpen(uint64_t gid) {
     if (g_lpShapeOpen) return;
     g_lpShapeOpen = true;
@@ -2402,10 +2416,16 @@ static void lpShapeOpen(uint64_t gid) {
         default: break;
     }
     processing_begin_shape(gid, k);
-    for (const auto& v : g_lpShape) if (v.ring == 0) processing_vertex(gid, v.x, v.y);
+    // Java's default renderer draws real curves, P2D and P3D their points
+    const bool curves = k == 0 && !cppBlendsVertexColors();
+    auto send = [&](const LpShapeVert& v) {
+        if (!curves || !v.curve) processing_vertex(gid, v.x, v.y);
+        else if (v.curve == 2) processing_bezier_vertex(gid, v.h[0], v.h[1], v.h[2], v.h[3], v.x, v.y);
+    };
+    for (const auto& v : g_lpShape) if (v.ring == 0) send(v);
     for (int r = 1; r <= g_lpRings; r++) {
         processing_begin_contour(gid);
-        for (const auto& v : g_lpShape) if (v.ring == r) processing_vertex(gid, v.x, v.y);
+        for (const auto& v : g_lpShape) if (v.ring == r) send(v);
         processing_end_contour(gid);
     }
 }
@@ -2757,6 +2777,9 @@ static void lpCurveVertex(PApplet* p, float x, float y, float z) {
                       {0,       1,       0,        0} };
     bool flat = P0[2] == 0 && P1[2] == 0 && P2[2] == 0 && P3[2] == 0;
     int d = p->curveDetailVal > 0 ? p->curveDetailVal : 20;
+#ifdef CPPMODE_BACKEND_LIBPROCESSING
+    size_t first = g_lpShape.size() + (n == 4 ? 1 : 0);
+#endif
     for (int i = (n == 4 ? 0 : 1); i <= d; i++) {
         float t = i / (float)d, T[4] = {t*t*t, t*t, t, 1}, w[4];
         for (int k = 0; k < 4; k++) w[k] = T[0]*m[0][k] + T[1]*m[1][k] + T[2]*m[2][k] + T[3]*m[3][k];
@@ -2764,6 +2787,11 @@ static void lpCurveVertex(PApplet* p, float x, float y, float z) {
         for (int a = 0; a < 3; a++) q[a] = w[0]*P0[a] + w[1]*P1[a] + w[2]*P2[a] + w[3]*P3[a];
         if (flat) p->vertex(q[0], q[1]); else p->vertex(q[0], q[1], q[2]);
     }
+#ifdef CPPMODE_BACKEND_LIBPROCESSING
+    const float c = (1 - s) / 6;
+    if (flat && p->_backend) lpMarkCurve(first, P1[0] + (P2[0] - P0[0]) * c, P1[1] + (P2[1] - P0[1]) * c,
+                                         P2[0] - (P3[0] - P1[0]) * c, P2[1] - (P3[1] - P1[1]) * c);
+#endif
 }
 // OpenGL: what texture() and normal() set for the shape being recorded
 static GLuint g_glTex = 0;
@@ -3187,8 +3215,10 @@ void PApplet::bezierVertex(float cx1,float cy1,float cx2,float cy2,float x,float
     if(_backend && inShape){  // cppmode-curves: sample with bezierDetail, like Java
         if (!g_lpHasLast) { vertex(x, y); return; }
         float x0 = g_lpLast[0], y0 = g_lpLast[1]; int sg = bezierDetailVal > 0 ? bezierDetailVal : 20;
+        const size_t first = g_lpShape.size();
         for (int i = 1; i <= sg; i++) { float t = i / (float)sg, u = 1 - t;
             vertex(u*u*u*x0 + 3*u*u*t*cx1 + 3*u*t*t*cx2 + t*t*t*x, u*u*u*y0 + 3*u*u*t*cy1 + 3*u*t*t*cy2 + t*t*t*y); }
+        lpMarkCurve(first, cx1, cy1, cx2, cy2);
         return; }
 #endif
     if(!inShape||shapeVerts.empty())return;
@@ -3202,8 +3232,10 @@ void PApplet::quadraticVertex(float cx,float cy,float x,float y){
     if(_backend && inShape){  // cppmode-curves
         if (!g_lpHasLast) { vertex(x, y); return; }
         float x0 = g_lpLast[0], y0 = g_lpLast[1]; int sg = bezierDetailVal > 0 ? bezierDetailVal : 20;
+        const size_t first = g_lpShape.size();
         for (int i = 1; i <= sg; i++) { float t = i / (float)sg, u = 1 - t;
             vertex(u*u*x0 + 2*u*t*cx + t*t*x, u*u*y0 + 2*u*t*cy + t*t*y); }
+        lpMarkCurve(first, x0 + (cx - x0) * 2 / 3, y0 + (cy - y0) * 2 / 3, x + (cx - x) * 2 / 3, y + (cy - y) * 2 / 3);
         return; }
 #endif
     if(!inShape||shapeVerts.empty())return;
@@ -6556,6 +6588,7 @@ void PApplet::run(){
     // Prevent freeze when dragging title bar on Windows
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
     {
+        lpSnapOutlines();
         _backend = new LibProcessingBackend();
 #if defined(_WIN32)
         _backend->init((uint64_t)(uintptr_t)glfwGetWin32Window(gWindow), 0,

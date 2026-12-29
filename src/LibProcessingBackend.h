@@ -40,6 +40,7 @@ inline ::std::uint64_t lpCalls = 0;
 #define processing_begin_contour(...) (++lpCalls, processing_begin_contour(__VA_ARGS__))
 #define processing_begin_draw(...) (++lpCalls, processing_begin_draw(__VA_ARGS__))
 #define processing_begin_shape(...) (++lpCalls, processing_begin_shape(__VA_ARGS__))
+#define processing_bezier_vertex(...) (++lpCalls, processing_bezier_vertex(__VA_ARGS__))
 #define processing_camera(...) (++lpCalls, processing_camera(__VA_ARGS__))
 #define processing_circle(...) (++lpCalls, processing_circle(__VA_ARGS__))
 #define processing_clear(...) (++lpCalls, processing_clear(__VA_ARGS__))
@@ -182,16 +183,15 @@ inline ::std::uint64_t lpCalls = 0;
 #ifndef _WIN32
 #include <dlfcn.h>
 #endif
-// See-through colors mix like Java's: by their screen values, not as light. Only newer engines
-// can, so the call is looked up by name. It counts for every canvas and shader made after it.
-static inline void cppmode_lp_srgb_blending() {
+// Settings that only newer engines have, looked up by name so that older ones still work
+static inline void cppmode_lp_set(const char* name, bool on) {
 #ifdef _WIN32
     HMODULE lib = GetModuleHandleA("processing.dll");
-    void* f = lib ? (void*)GetProcAddress(lib, "processing_set_srgb_blending") : nullptr;
+    void* f = lib ? (void*)GetProcAddress(lib, name) : nullptr;
 #else
-    void* f = dlsym(RTLD_DEFAULT, "processing_set_srgb_blending");
+    void* f = dlsym(RTLD_DEFAULT, name);
 #endif
-    if (f) ((void (*)(bool))f)(true);
+    if (f) ((void (*)(bool))f)(on);
 }
 
 class LibProcessingBackend final : public ProcessingBackend {
@@ -206,7 +206,9 @@ public:
         // so the default asset root is fine.
         processing_init();
         check("processing_init");
-        cppmode_lp_srgb_blending();
+        // See-through colors mix like Java's: by their screen values, not as light.
+        // It counts for every canvas and shader made after it.
+        cppmode_lp_set("processing_set_srgb_blending", true);
 
         // Use the auto-detecting Linux variant -- it picks X11 or Wayland
         // from the environment automatically.
