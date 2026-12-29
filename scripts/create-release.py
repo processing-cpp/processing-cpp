@@ -126,12 +126,13 @@ def wait_for_run(workflow_file, run_id):
         time.sleep(15)
 
 def trigger_and_wait(workflow_file):
-    """Trigger a workflow and wait for it. Returns (workflow_file, run_id|None)."""
+    """Trigger a workflow and wait for it. Returns (workflow_file, run_id|None).
+    One job failing doesn't take away what the others made: the run counts
+    either way, and what's missing is reported one by one."""
     run_id = trigger_workflow(workflow_file)
-    if run_id is None:
-        return workflow_file, None
-    ok = wait_for_run(workflow_file, run_id)
-    return workflow_file, run_id if ok else None
+    if run_id is not None:
+        wait_for_run(workflow_file, run_id)
+    return workflow_file, run_id
 
 # ── Artifact downloads ─────────────────────────────────────────────────────────
 
@@ -143,7 +144,8 @@ def download_artifact(run_id, artifact_name, dest_dir, flatten=False):
         r = gh("run", "download", str(run_id), "--repo", REPO,
                "--name", artifact_name, "--dir", tmp)
         if r.returncode != 0:
-            log(f"  WARNING [{artifact_name}]: {r.stderr.strip()[:120]}")
+            # shows on the run's page on GitHub, not only in the log
+            log(f"::warning::{artifact_name} is not in this release: {r.stderr.strip()[:120]}")
             return
         for f in Path(tmp).rglob("*"):
             if f.is_file():
@@ -296,7 +298,7 @@ def main():
             wf, run_id = f.result()
             run_ids[wf] = run_id
             if run_id is None:
-                log(f"  WARNING: {wf} did not complete successfully — its artifacts will be skipped")
+                log(f"  WARNING: {wf} couldn't be started; its artifacts will be missing")
 
     download_all_artifacts(run_ids)
 
@@ -305,6 +307,12 @@ def main():
                             LIBPROCESSING_TAG])
     if fetch.returncode != 0:
         log("  ERROR: couldn't fetch libprocessing; not building the release zips"); sys.exit(1)
+    # fetch-libprocessing.py passes over what the engine's release doesn't have
+    for plat, lib in (("linux-x64", "libprocessing.so"), ("macos-arm64", "libprocessing.dylib"),
+                      ("windows-x64", "processing.dll")):
+        if not os.path.isfile(os.path.join(CPPMODE_DIR, "libs", plat, "libprocessing", lib)):
+            log(f"  ERROR: no {lib} for {plat}. Is libprocessing {LIBPROCESSING_TAG} released, with that platform?")
+            sys.exit(1)
 
     build_zip(version)  # CppMode.zip: everything, including the libprocessing renderer
     if version and "--publish" in sys.argv:

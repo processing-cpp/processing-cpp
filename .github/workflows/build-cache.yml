@@ -2,7 +2,9 @@ name: Build precompiled cache (Processing.o)
 
 on:
   workflow_dispatch:
+  # not on tags: release.yml starts this itself
   push:
+    branches: [main]
     paths:
       - 'src/Processing.cpp'
       - 'src/Processing.h'
@@ -89,7 +91,9 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
-          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-glfw mingw-w64-x86_64-glew
+          # only the compiler: MSYS2 has no GLFW for MINGW64 anymore, and the
+          # headers in libs/include are what Processing uses to compile too
+          install: mingw-w64-x86_64-gcc
 
       - name: Bundle gcc runtime DLLs
         shell: msys2 {0}
@@ -115,7 +119,7 @@ jobs:
           CFLAGS="-std=c++2c -O2 -march=x86-64"
           LFLAGS="-static-libgcc -static-libstdc++"
           DEFS="-DPROCESSING_HAS_STB_IMAGE -DPROCESSING_HAS_STB_TRUETYPE"
-          INC="-I src -I glew-2.3.1/include"
+          INC="-I src -I glew-2.3.1/include -I libs/include"
 
 
           echo "Building Processing.o..."
@@ -154,87 +158,45 @@ jobs:
           name: cache-windows-x64-libprocessing
           path: cache/windows-x64-libprocessing/
 
-  macos-arm64:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install deps
-        run: |
-          export HOMEBREW_NO_REQUIRE_TAP_TRUST=1
-          brew install glfw glew
-
-      - name: Build cache
-        run: |
-          mkdir -p cache/macos-arm64
-          BREW=$(brew --prefix)
-          FLAGS="-std=c++2c -O2 -w -DPROCESSING_HAS_STB_IMAGE -DPROCESSING_HAS_STB_TRUETYPE -I src -I $BREW/include"
-
-
-          echo "Building Processing.o..."
-          g++ $FLAGS -Wno-error -c src/Processing.cpp -o cache/macos-arm64/Processing.o || echo "WARNING: Processing.o failed"
-          echo "Building Processing_defaults.o..."
-          g++ $FLAGS -Wno-error -c src/Processing_defaults.cpp -o cache/macos-arm64/Processing_defaults.o || echo "WARNING: defaults.o failed"
-
-          ls -lh cache/macos-arm64/
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cache-macos-arm64
-          path: cache/macos-arm64/
-
-      # The same two objects built for the libprocessing renderer, so picking it
-      # in the toolbar doesn't compile Processing.cpp on the user's computer first.
-      # The header is the same on every platform; the committed Linux copy is the fallback.
-      # Its folder goes first: macOS and Windows don't tell processing.h from
-      # src/Processing.h, so with src first <processing.h> finds the wrong file.
-      - name: Build libprocessing cache
-        continue-on-error: true
-        run: |
-          D=cache/macos-arm64-libprocessing; mkdir -p "$D"
-          H=libs/macos-arm64/libprocessing/include
-          [ -f "$H/processing.h" ] || H=libs/linux-x64/libprocessing/include
-          FLAGS="-I $H -std=c++2c -O2 -w -DPROCESSING_HAS_STB_IMAGE -DPROCESSING_HAS_STB_TRUETYPE -I src -I $(brew --prefix)/include -DCPPMODE_BACKEND_LIBPROCESSING -I libs/include"
-          g++ $FLAGS -c src/Processing.cpp -o "$D/Processing.o"
-          g++ $FLAGS -c src/Processing_defaults.cpp -o "$D/Processing_defaults.o"
-          ls -lh "$D"
-
-      - uses: actions/upload-artifact@v4
-        if: hashFiles('cache/macos-arm64-libprocessing/Processing.o') != ''
-        with:
-          name: cache-macos-arm64-libprocessing
-          path: cache/macos-arm64-libprocessing/
-
-  macos-x64:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install deps
-        run: |
-          export HOMEBREW_NO_REQUIRE_TAP_TRUST=1
-          brew install glfw glew
-
-      - name: Build cache
-        run: |
-          mkdir -p cache/macos-x64
-          BREW=$(brew --prefix)
+  # Both Macs' objects, on an Intel Mac: GitHub often has no Apple Silicon machine
+  # free and gives up on the job. clang builds for either from any Mac.
+  macos:
+    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           # 13.3: std::to_chars for floats (used in Processing.h) needs it, and
           # std::filesystem needs 10.15. Intel Macs from 2017 on run macOS 13.
-          FLAGS="-std=c++2c -O2 -w -target x86_64-apple-macos13.3 -DPROCESSING_HAS_STB_IMAGE -DPROCESSING_HAS_STB_TRUETYPE -I src -I $BREW/include"
+          - { plat: macos-arm64, target: arm64-apple-macos13.3,  arch: arm64 }
+          - { plat: macos-x64,   target: x86_64-apple-macos13.3, arch: x86_64 }
+    name: ${{ matrix.plat }}
+    env:
+      FLAGS: >-
+        -std=c++2c -O2 -w -target ${{ matrix.target }}
+        -DPROCESSING_HAS_STB_IMAGE -DPROCESSING_HAS_STB_TRUETYPE -I src
+    steps:
+      - uses: actions/checkout@v4
 
+      # the newest one, as on macos-latest; this machine's default is older
+      - name: Xcode 26
+        run: |
+          x=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+          sudo xcode-select -s "$x"
+          clang++ --version
 
-          echo "Building Processing.o..."
-          g++ $FLAGS -Wno-error -c src/Processing.cpp -o cache/macos-x64/Processing.o || echo "WARNING: Processing.o failed"
-          echo "Building Processing_defaults.o..."
-          g++ $FLAGS -Wno-error -c src/Processing_defaults.cpp -o cache/macos-x64/Processing_defaults.o || echo "WARNING: defaults.o failed"
-
-          ls -lh cache/macos-x64/
+      - name: Build cache
+        run: |
+          D=cache/${{ matrix.plat }}; mkdir -p "$D"
+          clang++ $FLAGS -I libs/include -c src/Processing.cpp -o "$D/Processing.o"
+          clang++ $FLAGS -I libs/include -c src/Processing_defaults.cpp -o "$D/Processing_defaults.o"
+          for o in "$D"/*.o; do [ "$(lipo -archs "$o")" = ${{ matrix.arch }} ]; done
+          ls -lh "$D"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: cache-macos-x64
-          path: cache/macos-x64/
+          name: cache-${{ matrix.plat }}
+          path: cache/${{ matrix.plat }}/
 
       # The same two objects built for the libprocessing renderer, so picking it
       # in the toolbar doesn't compile Processing.cpp on the user's computer first.
@@ -244,18 +206,16 @@ jobs:
       - name: Build libprocessing cache
         continue-on-error: true
         run: |
-          D=cache/macos-x64-libprocessing; mkdir -p "$D"
-          H=libs/macos-x64/libprocessing/include
+          D=cache/${{ matrix.plat }}-libprocessing; mkdir -p "$D"
+          H=libs/${{ matrix.plat }}/libprocessing/include
           [ -f "$H/processing.h" ] || H=libs/linux-x64/libprocessing/include
-          FLAGS="-I $H -std=c++2c -O2 -w -target x86_64-apple-macos13.3 -DPROCESSING_HAS_STB_IMAGE -DPROCESSING_HAS_STB_TRUETYPE -I src -I $(brew --prefix)/include -DCPPMODE_BACKEND_LIBPROCESSING -I libs/include"
-          g++ $FLAGS -c src/Processing.cpp -o "$D/Processing.o"
-          g++ $FLAGS -c src/Processing_defaults.cpp -o "$D/Processing_defaults.o"
+          for f in Processing Processing_defaults; do
+            clang++ -I $H $FLAGS -DCPPMODE_BACKEND_LIBPROCESSING -I libs/include -c src/$f.cpp -o "$D/$f.o"
+          done
           ls -lh "$D"
 
       - uses: actions/upload-artifact@v4
-        if: hashFiles('cache/macos-x64-libprocessing/Processing.o') != ''
+        if: hashFiles(format('cache/{0}-libprocessing/Processing.o', matrix.plat)) != ''
         with:
-          name: cache-macos-x64-libprocessing
-          path: cache/macos-x64-libprocessing/
-
-
+          name: cache-${{ matrix.plat }}-libprocessing
+          path: cache/${{ matrix.plat }}-libprocessing/
