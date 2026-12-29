@@ -63,6 +63,7 @@ inline void rotateY(float a)                           { if(::Processing::PApple
 inline void rotateZ(float a)                           { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->rotateZ(a); }
 inline void scale(float s)                             { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->scale(s); }
 inline void scale(float x,float y)                     { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->scale(x,y); }
+inline void scale(float x,float y,float z)             { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->scale(x,y,z); }
 inline void pushMatrix()                               { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->pushMatrix(); }
 inline void popMatrix()                                { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->popMatrix(); }
 inline void push()                                     { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->push(); }

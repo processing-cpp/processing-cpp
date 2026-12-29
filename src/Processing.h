@@ -1062,6 +1062,7 @@ public:
     float textWidth(const ::std::string& s);
     void push(); void pop();
     void scale(float sx, float sy);
+    void scale(float sx, float sy, float sz);
     void resetMatrix();
     void shearX(float a); void shearY(float a);
     void normal(float nx, float ny, float nz);
@@ -5211,6 +5212,7 @@ struct PApplet {
     void translate(float x, float y, float z);
     void scale(float s);
     void scale(float sx, float sy);
+    void scale(float sx, float sy, float sz);
     void rotate(float angle);
     void shearX(float angle);
     void shearY(float angle);
@@ -5229,6 +5231,8 @@ struct PApplet {
     void scale(A s){ scale((float)s); }
     template<typename A,typename B,typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>>>
     void scale(A sx,B sy){ scale((float)sx,(float)sy); }
+    template<typename A,typename B,typename C,typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>&&::Processing::_is_numeric_v<C>>>
+    void scale(A sx,B sy,C sz){ scale((float)sx,(float)sy,(float)sz); }
     template<typename A,typename=::std::enable_if_t<::Processing::_is_numeric_v<A>>>
     void rotate(A a){ rotate((float)a); }
     template<typename A,typename B,typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>>>

@@ -180,8 +180,22 @@ static void color4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a) {
     track();
 }
 static void colorMaterial(GLenum, GLenum mode) { matMode = mode; track(); }
-static void enable(GLenum cap)  { if (cap == GL_COLOR_MATERIAL) { matOn = true; track(); } else ::glEnable(cap); }
-static void disable(GLenum cap) { if (cap == GL_COLOR_MATERIAL) matOn = false; else ::glDisable(cap); }
+// The normal can't be set between shapes there and isn't kept, so it goes with each lit vertex.
+static bool lit = false;
+static GLfloat nrm[3] = {0, 0, 1};
+static void normal3f(GLfloat x, GLfloat y, GLfloat z) { nrm[0] = x; nrm[1] = y; nrm[2] = z; }
+static void vertex3f(GLfloat x, GLfloat y, GLfloat z) { if (lit) ::glNormal3f(nrm[0], nrm[1], nrm[2]); ::glVertex3f(x, y, z); }
+static void vertex2f(GLfloat x, GLfloat y) { if (lit) ::glNormal3f(nrm[0], nrm[1], nrm[2]); ::glVertex2f(x, y); }
+static void enable(GLenum cap)  {
+    if (cap == GL_COLOR_MATERIAL) { matOn = true; track(); return; }
+    if (cap == GL_LIGHTING) lit = true;
+    ::glEnable(cap);
+}
+static void disable(GLenum cap) {
+    if (cap == GL_COLOR_MATERIAL) { matOn = false; return; }
+    if (cap == GL_LIGHTING) lit = false;
+    ::glDisable(cap);
+}
 static GLboolean isEnabled(GLenum cap) { return cap == GL_COLOR_MATERIAL ? (GLboolean)matOn : ::glIsEnabled(cap); }
 // Falloff travels in the lights' unused fourth numbers. Spot lights get a uniform of their own:
 // direction and cosine of the cone's angle, then the concentration. -2 is a light without a cone.
@@ -260,6 +274,9 @@ static void getMaterial(GLenum what, GLfloat* v) {
 #define glColor4f webgl::color4f
 #define glColorMaterial webgl::colorMaterial
 #define glEnable webgl::enable
+#define glNormal3f webgl::normal3f
+#define glVertex3f webgl::vertex3f
+#define glVertex2f webgl::vertex2f
 #define glDisable webgl::disable
 #define glIsEnabled webgl::isEnabled
 #define glMaterialfv(face, what, v) webgl::material(what, v)
@@ -756,6 +773,9 @@ static void glLightReach(GLenum lt, GLfloat c, GLfloat l, GLfloat q, GLfloat cut
     glLightf(lt, GL_SPOT_EXPONENT, conc);
 }
 static void glLightsOff() {
+#ifndef __EMSCRIPTEN__
+    glEnable(GL_NORMALIZE);  // scale() doesn't change how bright a shape is; browsers always do this
+#endif
     const GLfloat black[] = {0, 0, 0, 1};
     for (int i = 0; i < 8; i++) {
         glDisable(GL_LIGHT0 + i);
@@ -765,8 +785,41 @@ static void glLightsOff() {
         glLightReach(GL_LIGHT0 + i, 1, 0, 0);
     }
 }
+// The normal() in use. Java draws a surface's back with its normal turned around, and a shape
+// without a normal() gets one from its own corners. View finds which side the viewer sees.
+static GLfloat g_normal[3] = {0, 0, 1};
+static int g_normalCalls = 0;  // since beginShape()
+static ::std::vector<::std::array<float,3>> g_shapeNormals;
+struct GlView {
+    float eye[3]; bool ortho, mirrored;
+    GlView() {
+        GLfloat m[16], p[16];
+        glGetFloatv(GL_MODELVIEW_MATRIX, m); glGetFloatv(GL_PROJECTION_MATRIX, p);
+        ortho = p[15] != 0;
+        float c[3][3];  // cofactors: the inverse, times the determinant
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) {
+            int a = (i + 1) % 3, b = (i + 2) % 3, d = (j + 1) % 3, e = (j + 2) % 3;
+            c[i][j] = m[a * 4 + d] * m[b * 4 + e] - m[a * 4 + e] * m[b * 4 + d];
+        }
+        float det = m[0] * c[0][0] + m[1] * c[0][1] + m[2] * c[0][2];
+        mirrored = det < 0;
+        const float at[3] = {ortho ? 0 : -m[12], ortho ? 0 : -m[13], ortho ? 1 : -m[14]};
+        for (int i = 0; i < 3; i++) eye[i] = det == 0 ? 0 : (c[i][0] * at[0] + c[i][1] * at[1] + c[i][2] * at[2]) / det;
+    }
+    // is the side that n points out of the front, seen from here?
+    bool front(const float* n, float x, float y, float z) const {
+        float d = ortho ? n[0] * eye[0] + n[1] * eye[1] + n[2] * eye[2]
+                        : n[0] * (eye[0] - x) + n[1] * (eye[1] - y) + n[2] * (eye[2] - z);
+        return (d >= 0) != mirrored;
+    }
+};
 void PApplet::applyFill() {
     glColor4f(fillR, fillG, fillB, fillA);
+    if (lightsEnabled) {
+        const float flat[3] = {0, 0, 1};
+        float side = GlView().front(flat, 0, 0, 0) ? 1.0f : -1.0f;
+        glNormal3f(g_normal[0] * side, g_normal[1] * side, g_normal[2] * side);
+    }
     // Always enable blend -- shapes with alpha need it, opaque shapes don't hurt
     glEnable(GL_BLEND);
     glApplyBlend(g_glBlendMode);
@@ -2655,6 +2708,7 @@ static void lpCurveVertex(PApplet* p, float x, float y, float z) {
 void PApplet::beginShape(int kind){
     g_curvePts.clear();  // cppmode-glcurves
     g_glContours.clear(); g_glContourCols.clear();
+    g_shapeNormals.clear(); g_normalCalls = 0;
     shapeKind = kind;
     inShape   = true;
     shape3D   = false;
@@ -2679,6 +2733,7 @@ void PApplet::vertex(float x, float y) {
 #endif
     if (inContour) { contourVerts.push_back({x,y}); g_glContourCol.push_back({fillR, fillG, fillB, fillA}); return; }
     if (!inShape)  return;
+    g_shapeNormals.push_back({g_normal[0], g_normal[1], g_normal[2]});
     shapeVerts.push_back({x, y});
     shapeCols.push_back({fillR, fillG, fillB, fillA}); shapeVerts3D.push_back({x, y, 0.0f});
 }
@@ -2695,6 +2750,7 @@ void PApplet::vertex(float x, float y, float z) {
 #endif
     if (inContour) { contourVerts.push_back({x,y}); g_glContourCol.push_back({fillR, fillG, fillB, fillA}); return; }
     if (!inShape)  return;
+    g_shapeNormals.push_back({g_normal[0], g_normal[1], g_normal[2]});
     shapeVerts.push_back({x, y});
     shapeCols.push_back({fillR, fillG, fillB, fillA}); shapeVerts3D.push_back({x, y, z});
     if (z != 0.0f) shape3D = true;
@@ -2704,6 +2760,7 @@ void PApplet::vertex(float x, float y, float u, float v) {
     if(_backend){ vertex(x, y, 0.0f, u, v); return; }
 #endif
     if (!inShape) return;
+    g_shapeNormals.push_back({g_normal[0], g_normal[1], g_normal[2]});
     shapeVerts.push_back({x, y});
     shapeCols.push_back({fillR, fillG, fillB, fillA}); shapeVerts3D.push_back({x, y, 0.0f});
     // UV stored for future texture mapping support
@@ -2721,6 +2778,7 @@ void PApplet::vertex(float x, float y, float z, float u, float v) {
         return; }
 #endif
     if (!inShape) return;
+    g_shapeNormals.push_back({g_normal[0], g_normal[1], g_normal[2]});
     shapeVerts.push_back({x, y});
     shapeCols.push_back({fillR, fillG, fillB, fillA}); shapeVerts3D.push_back({x, y, z});
     if (z != 0.0f) shape3D = true;
@@ -2742,9 +2800,10 @@ void PApplet::endContour()  {
     inContour=false; contourVerts.clear();}
 
 // cppmode-blend: OpenGL fill of a shape whose vertices have different fills, cut into the same
-// triangles as Java, and of polygons that cross themselves. false: nothing special about it.
+// triangles as Java, of polygons that cross themselves, and of shapes under lights, with their
+// normals. false: nothing special about it.
 template <class F>
-static bool glBlendedFill(F applyFill, const ::std::array<float,4>& now, int kind, const ::std::vector<::std::array<float,3>>& verts, const ::std::vector<::std::array<float,4>>& cols) {
+static bool glBlendedFill(F applyFill, bool lit, const ::std::array<float,4>& now, int kind, const ::std::vector<::std::array<float,3>>& verts, const ::std::vector<::std::array<float,4>>& cols) {
     const bool blends = cppBlendsVertexColors();
     if ((!blends && kind != -1) || cols.size() != verts.size() || g_glContourCols.size() != g_glContours.size()) return false;
     ::std::vector<ShapePt> pts;
@@ -2754,14 +2813,36 @@ static bool glBlendedFill(F applyFill, const ::std::array<float,4>& now, int kin
     bool mixed = false;
     for (const auto& q : pts) if (q.r != pts[0].r || q.g != pts[0].g || q.b != pts[0].b || q.a != pts[0].a) { mixed = true; break; }
     ShapeTris t;
-    if (!mixed && (kind != -1 || !g_glContours.empty() || !shapeCrosses(pts))) return false;
+    bool special = mixed || lit;
+#ifdef __EMSCRIPTEN__
+    special = special || kind == QUADS;  // WebGL has only triangles
+#endif
+    if (!special && (kind != -1 || !g_glContours.empty() || !shapeCrosses(pts))) return false;
     if (!shapeTris(kind, pts, t)) return false;
+    ::std::vector<::std::array<float,3>> norms;
+    if (lit) {
+        const GlView view;
+        const bool given = g_normalCalls > 0 && g_shapeNormals.size() == verts.size();
+        norms.assign(pts.size(), {0, 0, 1});
+        for (const auto& tr : t) {
+            int k = 0, id[3]; for (int i : tr) id[k++] = i;
+            const auto &a = pts[id[0]], &b = pts[id[1]], &c = pts[id[2]];
+            const float u[3] = {c.x - b.x, c.y - b.y, c.z - b.z}, v[3] = {a.x - b.x, a.y - b.y, a.z - b.z};
+            float n[3] = {u[1]*v[2] - v[1]*u[2], u[2]*v[0] - v[2]*u[0], u[0]*v[1] - v[0]*u[1]};
+            const float len = ::std::sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
+            if (len == 0) continue;
+            const float side = view.front(n, b.x, b.y, b.z) ? 1.0f : -1.0f;
+            for (int i : id) for (int j = 0; j < 3; j++)
+                norms[i][j] = side * (given ? (i < (int)verts.size() ? g_shapeNormals[i][j] : g_normal[j]) : n[j] / len);
+        }
+    }
     glDisable(GL_CULL_FACE);
     if (kind != -1) { glEnable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(1.0f, 1.0f); }  // as in endShape()
     applyFill();
     glBegin(GL_TRIANGLES);
     for (const auto& tr : t) for (int i : tr) {
         glColor4f(pts[i].r, pts[i].g, pts[i].b, pts[i].a);
+        if (lit) glNormal3f(norms[i][0], norms[i][1], norms[i][2]);
         glVertex3f(pts[i].x, pts[i].y, pts[i].z);
     }
     glEnd();
@@ -2846,7 +2927,7 @@ void PApplet::endShape(int mode){
             default:            gm=GL_POLYGON;       break;
         }
 
-        if(doFill && shapeKind != POINTS && shapeKind != LINES && !glBlendedFill([this]{ applyFill(); }, {fillR, fillG, fillB, fillA}, shapeKind, shapeVerts3D, shapeCols)){
+        if(doFill && shapeKind != POINTS && shapeKind != LINES && !glBlendedFill([this]{ applyFill(); }, lightsEnabled, {fillR, fillG, fillB, fillA}, shapeKind, shapeVerts3D, shapeCols)){
             glEnable(GL_POLYGON_OFFSET_FILL);
             glPolygonOffset(1.0f, 1.0f);
             applyFill();
@@ -2961,7 +3042,7 @@ void PApplet::endShape(int mode){
     // Use stencil buffer to fill arbitrary (including concave) polygons correctly.
     // This matches Java Processing's polygon fill behavior.
     if(shapeKind==-1 || shapeKind==CLOSE){
-        if(doFill && shapeVerts.size()>=3 && !glBlendedFill([this]{ applyFill(); }, {fillR, fillG, fillB, fillA}, -1, shapeVerts3D, shapeCols)){
+        if(doFill && shapeVerts.size()>=3 && !glBlendedFill([this]{ applyFill(); }, lightsEnabled, {fillR, fillG, fillB, fillA}, -1, shapeVerts3D, shapeCols)){
             glDisable(GL_CULL_FACE);
 
             // Step 1: Write polygon to stencil buffer using odd-even fill rule
@@ -3134,8 +3215,9 @@ void PApplet::applyMatrix(float n00,float n01,float n02,float n03,float n10,floa
 void PApplet::translate(float x,float y)        {if(_backend){_backend->translate(x,y,0);return;}glTranslatef(x,y,0);}
 void PApplet::translate(float x,float y,float z){
     if(_backend){_backend->translate(x,y,z);return;}glTranslatef(x,y,z);}
-void PApplet::scale(float s)                    {if(_backend){_backend->scale(s,s,1);return;}glScalef(s,s,1);}
+void PApplet::scale(float s)                    {if(_backend){_backend->scale(s,s,s);return;}glScalef(s,s,s);}
 void PApplet::scale(float sx,float sy)          {if(_backend){_backend->scale(sx,sy,1);return;}glScalef(sx,sy,1);}
+void PApplet::scale(float sx,float sy,float sz) {if(_backend){_backend->scale(sx,sy,sz);return;}glScalef(sx,sy,sz);}
 void PApplet::rotate(float a)                   {if(_backend){_backend->rotate_z(a);return;}glRotatef(a*180.0f/PI,0,0,1);}
 void PApplet::shearX(float a)                   {if(_backend){_backend->shear_x(a);return;}float m[]={1,0,0,0,::std::tan(a),1,0,0,0,0,1,0,0,0,0,1};glMultMatrixf(m);}
 void PApplet::shearY(float a)                   {if(_backend){_backend->shear_y(a);return;}float m[]={1,::std::tan(a),0,0,0,1,0,0,0,0,1,0,0,0,0,1};glMultMatrixf(m);}
@@ -4201,6 +4283,7 @@ void PApplet::normal(float nx, float ny, float nz) {
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
     if (_backend) { g_lpNormal[0] = nx; g_lpNormal[1] = ny; g_lpNormal[2] = nz; g_lpHasNormal = true; return; }  // cppmode-api3
 #endif
+    g_normal[0] = nx; g_normal[1] = ny; g_normal[2] = nz; g_normalCalls++;
     glNormal3f(nx, ny, nz); }
 
 // =============================================================================
@@ -6519,6 +6602,7 @@ void PApplet::run(){
             // in each this->draw() call.
             glLightsOff();
             g_falloff[0] = 1; g_falloff[1] = g_falloff[2] = 0;
+            g_normal[0] = g_normal[1] = 0; g_normal[2] = 1;
             glDisable(GL_LIGHTING);
             glDisable(GL_COLOR_MATERIAL);
             // No global ambient by default (Java Processing uses 0 unless ambientLight() called)
@@ -6653,6 +6737,7 @@ void PApplet::run(){
             // reset lights each frame
             glLightsOff();
             g_falloff[0] = 1; g_falloff[1] = g_falloff[2] = 0;
+            g_normal[0] = g_normal[1] = 0; g_normal[2] = 1;
             glDisable(GL_LIGHTING);
             glDisable(GL_COLOR_MATERIAL);
             p->lightsEnabled=false; p->lightIndex=0;
@@ -6722,6 +6807,7 @@ float PGraphics::textWidth(const ::std::string& s)       { return PApplet::g_pap
 void PGraphics::push()                                 { if(PApplet::g_papplet) PApplet::g_papplet->push(); }
 void PGraphics::pop()                                  { if(PApplet::g_papplet) PApplet::g_papplet->pop(); }
 void PGraphics::scale(float sx,float sy)               { if(PApplet::g_papplet) PApplet::g_papplet->scale(sx,sy); }
+void PGraphics::scale(float sx,float sy,float sz)      { if(PApplet::g_papplet) PApplet::g_papplet->scale(sx,sy,sz); }
 void PGraphics::rect(float x,float y,float w,float h,float r)                     { if(PApplet::g_papplet) PApplet::g_papplet->rect(x,y,w,h,r); }
 void PGraphics::resetMatrix()                          { if(PApplet::g_papplet) PApplet::g_papplet->resetMatrix(); }
 void PGraphics::shearX(float a)                        { if(PApplet::g_papplet) PApplet::g_papplet->shearX(a); }
