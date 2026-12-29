@@ -76,7 +76,7 @@ class HScrollbar {
     if (firstMousePress && over) {
       locked = true;
     }
-    if (!_mousePressed) {
+    if (!mousePressed) {
       locked = false;
     }
     if (locked) {
