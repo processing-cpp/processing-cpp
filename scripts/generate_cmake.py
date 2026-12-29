@@ -297,7 +297,14 @@ project(processing_cpp VERSION __PROCESSING_CPP_VERSION__ LANGUAGES CXX)
 # scripts/generate_cmake.py. Don't hand-edit a copy of this folder;
 # re-run that script instead.
 
-set(CMAKE_CXX_STANDARD 26)
+# The newest C++ this compiler and this CMake both know, and at least C++20
+set(_processing_cpp_std 20)
+foreach(_std 23 26)
+    if("cxx_std_${_std}" IN_LIST CMAKE_CXX_COMPILE_FEATURES)
+        set(_processing_cpp_std ${_std})
+    endif()
+endforeach()
+set(CMAKE_CXX_STANDARD ${_processing_cpp_std})
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # Needed early -- CMAKE_INSTALL_INCLUDEDIR (used a few lines down, in
@@ -321,7 +328,7 @@ target_compile_definitions(processing_cpp PUBLIC
     PROCESSING_HAS_STB_TRUETYPE
 )
 
-target_compile_features(processing_cpp PUBLIC cxx_std_26)
+target_compile_features(processing_cpp PUBLIC cxx_std_${_processing_cpp_std})
 
 option(PROCESSING_CPP_FETCH_DEPS "Build GLFW/GLEW from source if missing" OFF)
 

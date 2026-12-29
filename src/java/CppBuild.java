@@ -279,15 +279,6 @@ public class CppBuild {
       cmd.add("-DCPPMODE_BACKEND_LIBPROCESSING"); cmd.add("-DPROCESSING_HAS_STB_IMAGE"); cmd.add("-DPROCESSING_HAS_STB_TRUETYPE");
     }
 
-    // Platform link flags
-    if (isWindows) {
-      addWindowsLinkFlags(cmd);
-    } else if (isMac) {
-      addMacLinkFlags(cmd);
-    } else {
-      addLinuxLinkFlags(cmd);
-    }
-
     // Cached Processing.o
     String os = System.getProperty("os.name", "").toLowerCase();
     String cacheSubDir = os.contains("win")  ? "cache/windows-x64"
@@ -306,6 +297,16 @@ public class CppBuild {
     if (defaultsO.exists())   cmd.add(defaultsO.getAbsolutePath());
 
     cmd.add("-o"); cmd.add(binary.getAbsolutePath());
+
+    // Platform link flags. After the objects: Ubuntu's g++ links with
+    // --as-needed, which drops a library that nothing before it uses.
+    if (isWindows) {
+      addWindowsLinkFlags(cmd);
+    } else if (isMac) {
+      addMacLinkFlags(cmd);
+    } else {
+      addLinuxLinkFlags(cmd);
+    }
 
     // FreeType: only when the cached Processing.o was built with it
     File ftMarker = new File(cacheDir, "freetype.flags");

@@ -224,7 +224,8 @@ for a *fast* one; the command above is enough to get a sketch running.)
 
 ## Requirements
 
-Any recent g++ or clang with C++2c support works. All three major
+g++ 13 or newer, or a recent clang. `run.sh` uses the newest C++ standard
+the compiler supports (`run.bat` always uses C++2c). All three major
 platforms are supported: Linux, macOS, and Windows via MSYS2.
 
 ## Installing GLFW, GLEW, and a compiler
@@ -436,6 +437,12 @@ esac
 # apart from each other.
 DEFINES=(-DPROCESSING_HAS_STB_IMAGE -DPROCESSING_HAS_STB_TRUETYPE)
 
+# The newest C++ this compiler knows. Ubuntu 24.04's g++ 13 has no c++2c.
+STD=c++20
+for s in c++2c c++23; do
+    if g++ -std="$s" -x c++ -fsyntax-only /dev/null 2>/dev/null; then STD="$s"; break; fi
+done
+
 ENGINE_DIR="$SCRIPT_DIR"
 LIB_DIR="$ENGINE_DIR/lib"
 LIB_A="$LIB_DIR/libprocessing_cpp.a"
@@ -456,10 +463,10 @@ fi
 if [ "$NEED_ENGINE_BUILD" -eq 1 ]; then
     echo "Compiling engine (first run, or engine source changed; ~10-15s)..."
     run_build_step "engine compile" \\
-        g++ -std=c++2c -O2 -c -I"$ENGINE_DIR/include" "${DEFINES[@]}" \\
+        g++ -std="$STD" -O2 -c -I"$ENGINE_DIR/include" "${DEFINES[@]}" \\
             "$ENGINE_DIR/src/Processing.cpp" -o "$LIB_DIR/Processing.o"
     run_build_step "engine compile" \\
-        g++ -std=c++2c -O2 -c -I"$ENGINE_DIR/include" "${DEFINES[@]}" \\
+        g++ -std="$STD" -O2 -c -I"$ENGINE_DIR/include" "${DEFINES[@]}" \\
             "$ENGINE_DIR/src/Processing_defaults.cpp" -o "$LIB_DIR/Processing_defaults.o"
     run_build_step "engine archive" \\
         ar rcs "$LIB_A" "$LIB_DIR/Processing.o" "$LIB_DIR/Processing_defaults.o"
@@ -476,13 +483,13 @@ fi
 if [ "$NEED_PCH_BUILD" -eq 1 ]; then
     echo "Precompiling Processing.h (first run, or it changed; speeds up every build after this one)..."
     run_build_step "header precompile" \\
-        g++ -std=c++2c -I"$ENGINE_DIR/include" "${DEFINES[@]}" "${COMPILE_FLAGS[@]}" \\
+        g++ -std="$STD" -I"$ENGINE_DIR/include" "${DEFINES[@]}" "${COMPILE_FLAGS[@]}" \\
             -x c++-header "$ENGINE_DIR/include/Processing.h" -o "$PCH_FILE"
 fi
 
 OUT="$PROJECT_DIR/.processing-cpp-build"
 run_build_step "sketch compile" \\
-    g++ -std=c++2c -I"$ENGINE_DIR/include" "${DEFINES[@]}" "${SOURCES[@]}" \\
+    g++ -std="$STD" -I"$ENGINE_DIR/include" "${DEFINES[@]}" "${SOURCES[@]}" \\
         -L"$LIB_DIR" -lprocessing_cpp "${GL_LIBS[@]}" \\
         -o "$OUT"
 

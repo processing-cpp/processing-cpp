@@ -36,6 +36,7 @@ DIST_DIR = REPO_ROOT / "dist"
 # removing them from this list.
 ENGINE_HEADERS = [
     "Processing.h",
+    "ProcessingBackend.h",
     "stb_image.h",
     "stb_image_write.h",
     "stb_truetype.h",
