@@ -43,7 +43,6 @@ template<class... A> inline uint64_t processing_begin_contour(A&&...) { return 0
 template<class... A> inline uint64_t processing_begin_shape(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_camera(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_check_error(A&&...) { return 0; }
-template<class... A> inline uint64_t processing_clear(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_clip(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_cursor(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_depth_test(A&&...) { return 0; }
@@ -756,25 +755,26 @@ color PApplet::lerpColor(color c1, color c2, float t) {
 static int g_glBlendMode = BLEND;
 static void glApplyBlend(int mode) {
     glEnable(GL_BLEND);
-    // Reset equation first (SUBTRACT changes it)
+    // Alpha adds up in every mode, like Java's: a see-through shape never makes
+    // an opaque createGraphics() canvas see-through
     glBlendEquation(GL_FUNC_ADD);
     switch (mode) {
-        case BLEND:    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); break;
-        case ADD:      glBlendFunc(GL_SRC_ALPHA, GL_ONE);                break;
-        case MULTIPLY: glBlendFunc(GL_DST_COLOR, GL_ZERO);               break;
-        case SCREEN:   glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_COLOR);      break;
-        case DARKEST:  glBlendFunc(GL_ONE, GL_ONE); glBlendEquation(GL_MIN); break;
-        case LIGHTEST: glBlendFunc(GL_ONE, GL_ONE); glBlendEquation(GL_MAX); break;
+        case ADD:       glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ONE, GL_ONE); break;
+        case MULTIPLY:  glBlendFuncSeparate(GL_ZERO, GL_SRC_COLOR, GL_ONE, GL_ONE); break;
+        case SCREEN:    glBlendFuncSeparate(GL_ONE_MINUS_DST_COLOR, GL_ONE, GL_ONE, GL_ONE); break;
+        case EXCLUSION: glBlendFuncSeparate(GL_ONE_MINUS_DST_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_ONE, GL_ONE); break;
+        case DARKEST:   glBlendFunc(GL_ONE, GL_ONE); glBlendEquationSeparate(GL_MIN, GL_FUNC_ADD); break;
+        case LIGHTEST:  glBlendFunc(GL_ONE, GL_ONE); glBlendEquationSeparate(GL_MAX, GL_FUNC_ADD); break;
         case DIFFERENCE:
-            glBlendEquation(GL_FUNC_SUBTRACT);
+            glBlendEquationSeparate(GL_FUNC_SUBTRACT, GL_FUNC_ADD);
             glBlendFunc(GL_ONE, GL_ONE);
             break;
         case SUBTRACT:
-            glBlendEquation(GL_FUNC_REVERSE_SUBTRACT);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+            glBlendEquationSeparate(GL_FUNC_REVERSE_SUBTRACT, GL_FUNC_ADD);
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ONE, GL_ONE);
             break;
-        case REPLACE:  glBlendFunc(GL_ONE, GL_ZERO);                     break;
-        default:       glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); break;
+        case REPLACE:   glBlendFunc(GL_ONE, GL_ZERO); break;
+        default:        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE); break;
     }
 }
 // Like Java, the material's ambient color is the fill color, until the sketch calls ambient()
@@ -1402,7 +1402,10 @@ void PApplet::background(const PImage& img) {
     if (defaultP3D) glEnable(GL_DEPTH_TEST);
 }
 void PApplet::clear(){
-    if(_backend){processing_clear(_backend->graphics_id());return;}glClearColor(0,0,0,0);glClear(GL_COLOR_BUFFER_BIT);}
+#ifdef CPPMODE_BACKEND_LIBPROCESSING
+    if(_backend){static_cast<LibProcessingBackend*>(_backend)->clear();return;}
+#endif
+    glClearColor(0,0,0,0);glClear(GL_COLOR_BUFFER_BIT);}
 
 // =============================================================================
 // FILL / STROKE
@@ -2479,8 +2482,8 @@ fn fragment(mesh: VertexOutput) -> @location(0) vec4<f32> {
         fprintf(stderr, "[CppMode] blended fills: shader failed: %s\n", e ? e : "(no message)");
         failed = true; return 0; }
     processing_material_set_double_sided(m, true);
-    // libprocessing reuses a pipeline for custom materials with equal settings, whatever their
-    // shader. Saying the default out loud keeps this one apart from the lighting's and the sketch's.
+    // Before v0.0.8-fork.3, libprocessing reuses a pipeline for custom materials with equal settings,
+    // whatever their shader. Saying the default out loud keeps this one apart from the lighting's.
     processing_material_set_depth_write(m, true);
     return m;
 }
@@ -5860,6 +5863,7 @@ void PApplet::blendMode(int mode) {
             case DARKEST:    lp=3; break;
             case LIGHTEST:   lp=4; break;
             case DIFFERENCE: lp=5; break;
+            case EXCLUSION:  lp=6; break;
             case MULTIPLY:   lp=7; break;
             case SCREEN:     lp=8; break;
             case REPLACE:    lp=9; break;
@@ -6637,7 +6641,7 @@ void PApplet::run(){
 #ifndef CPPMODE_BACKEND_LIBPROCESSING
     // Reset cached Phong shader so it recompiles fresh with current source
     if(phongProg){glDeleteProgram(phongProg);phongProg=0;}
-    glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glApplyBlend(BLEND);
     glEnable(GL_DEPTH_TEST);
     // Don't call setProjection here -- let size() in this->setup() do it
     // with the correct dimensions. Calling it now with winWidth=640,winHeight=480
@@ -8728,7 +8732,10 @@ static PShader* cppmodeLpLoadShader(const ::std::string& fragPath) {
     s->lp_shader = processing_shader_create(src.c_str());  // source, not path: the fork has no asset root here
     if (const char* e = processing_check_error()) { fprintf(stderr, "loadShader(\"%s\"): %s\n", rel.c_str(), e); s->lp_shader = 0; return s; }
     if (src.find("processing::filter") != ::std::string::npos) s->lp_filter = processing_filter_create(s->lp_shader);
-    else s->lp_material = processing_material_create_custom(s->lp_shader);
+    else if ((s->lp_material = processing_material_create_custom(s->lp_shader))) {
+        processing_material_set_double_sided(s->lp_material, true);  // rect(), ellipse() and triangle() face away
+        processing_material_set_depth_write(s->lp_material, true);   // the default; keeps it apart from the lighting, see lpBlendMat
+    }
     if (const char* e = processing_check_error()) fprintf(stderr, "loadShader(\"%s\"): %s\n", rel.c_str(), e);
     return s;
 }
@@ -8807,7 +8814,7 @@ void PApplet::blend(int sx,int sy,int sw,int sh,int dx,int dy,int dw,int dh,int 
     glEnable(GL_BLEND);glBlendFunc(sfact,dfact);
     glWindowPos2i(dx,winHeight-(dy+dh));
     glDrawPixels(dw,dh,GL_RGBA,GL_UNSIGNED_BYTE,dst.data());
-    glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glApplyBlend(g_glBlendMode);
 }
 
 void PApplet::copy(int sx,int sy,int sw,int sh,int dx,int dy,int dw,int dh){

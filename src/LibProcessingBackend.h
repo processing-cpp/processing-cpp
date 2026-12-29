@@ -179,6 +179,20 @@ inline ::std::uint64_t lpCalls = 0;
 #define processing_triangle(...) (++lpCalls, processing_triangle(__VA_ARGS__))
 #define processing_vertex(...) (++lpCalls, processing_vertex(__VA_ARGS__))
 // END CPPMODE COUNTED CALLS
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
+// See-through colors mix like Java's: by their screen values, not as light. Only newer engines
+// can, so the call is looked up by name. It counts for every canvas and shader made after it.
+static inline void cppmode_lp_srgb_blending() {
+#ifdef _WIN32
+    HMODULE lib = GetModuleHandleA("processing.dll");
+    void* f = lib ? (void*)GetProcAddress(lib, "processing_set_srgb_blending") : nullptr;
+#else
+    void* f = dlsym(RTLD_DEFAULT, "processing_set_srgb_blending");
+#endif
+    if (f) ((void (*)(bool))f)(true);
+}
 
 class LibProcessingBackend final : public ProcessingBackend {
 public:
@@ -192,6 +206,7 @@ public:
         // so the default asset root is fine.
         processing_init();
         check("processing_init");
+        cppmode_lp_srgb_blending();
 
         // Use the auto-detecting Linux variant -- it picks X11 or Wayland
         // from the environment automatically.
@@ -252,7 +267,11 @@ public:
 
     // Color
     void background(float r, float g, float b, float a) override {
+        if (_cpp_saved_gid && a < 1.0f) {  // only a createGraphics() canvas can be see-through
+            processing_background_color(_graphics_id, lp_rgba(r, g, b, a)); processing_flush(_graphics_id); return; }
         processing_background_color(_graphics_id, lp_rgba(r, g, b, 1.0f)); }
+    // The engine draws a see-through background after the shapes that follow it, so send it off first
+    void clear() { processing_clear(_graphics_id); processing_flush(_graphics_id); }
     void fill(float r, float g, float b, float a) override {
         processing_set_fill(_graphics_id, lp_rgba(r, g, b, a)); }
     void no_fill()   override { processing_no_fill(_graphics_id); }
@@ -498,7 +517,8 @@ public:
     // pg.beginDraw(): make the offscreen canvas on first use, then send all drawing to it
     bool cpp_pg_begin(int w, int h, uint64_t& surf, uint64_t& gid) {
         if (w <= 0 || h <= 0) return false;
-        if (!gid) {
+        const bool fresh = !gid;
+        if (fresh) {
             surf = processing_surface_create_offscreen((uint32_t)w, (uint32_t)h, 1.0f);
             check("processing_surface_create_offscreen");
             gid = processing_graphics_create(surf, (uint32_t)w, (uint32_t)h);
@@ -510,6 +530,7 @@ public:
         _cpp_saved_gid = _graphics_id;
         _graphics_id = gid;
         processing_begin_draw(gid); check("begin_draw (offscreen)");
+        if (fresh) clear();  // like Java, see-through until the sketch draws on it
         return true;
     }
     // pg.endDraw(): finish the offscreen frame and go back to the window
