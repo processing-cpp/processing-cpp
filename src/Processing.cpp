@@ -5564,6 +5564,13 @@ void PApplet::run(){
     redrawOnce = looping;
     auto last=::std::chrono::steady_clock::now();
 #ifndef __EMSCRIPTEN__
+    const auto loopStart = last;
+    double nextFrame = 0;         // when the next frame is due, in seconds since loopStart
+#ifndef CPPMODE_BACKEND_LIBPROCESSING
+    double syncedFrameTime = -1;  // the frame time the swap interval was last set for
+#endif
+#endif
+#ifndef __EMSCRIPTEN__
     // Drain Windows message queue before entering main loop.
     // On Windows, a WM_QUIT from a previous sketch run can be in the queue.
     // Poll multiple times to flush it, then forcibly clear the close flag.
@@ -5744,9 +5751,27 @@ void PApplet::run(){
         // sleep the remainder of the target frame time, then measure
         // the full wall-clock frame duration (draw + swap + sleep) and
         // report it as _targetFrameRate.
+        //
+        // The sleep follows a schedule instead of counting from the end of the
+        // last one: sleeps always run a little long, and adding that up made the
+        // sketch miss a screen refresh every few seconds, which shows as a hitch.
+        // It wakes 2 ms early so the buffer swap, not the sleep, meets the refresh.
+#ifndef CPPMODE_BACKEND_LIBPROCESSING
+        if (syncedFrameTime != targetFrameTime) {
+            // Swap on the screen's refresh so a frame never shows half of the next
+            // one (tearing), unless the sketch asks for more frames than the screen has.
+            syncedFrameTime = targetFrameTime;
+            GLFWmonitor* mon = glfwGetPrimaryMonitor();
+            const GLFWvidmode* vm = mon ? glfwGetVideoMode(mon) : nullptr;
+            int hz = vm && vm->refreshRate > 0 ? vm->refreshRate : 60;
+            glfwSwapInterval(1.0 / targetFrameTime > hz + 1 ? 0 : 1);
+        }
+#endif
         auto now = ::std::chrono::steady_clock::now();
-        double elapsed = ::std::chrono::duration<double>(now - last).count();
-        double sl = targetFrameTime - elapsed;
+        nextFrame += targetFrameTime;
+        double clock = ::std::chrono::duration<double>(now - loopStart).count();
+        if (clock > nextFrame + targetFrameTime) nextFrame = clock;  // fell behind: start over from here
+        double sl = nextFrame - clock - ::std::min(0.002, targetFrameTime / 4);
         if (sl > 0) {
             #ifdef _WIN32
             Sleep((DWORD)(sl * 1000.0));
@@ -5767,6 +5792,14 @@ void PApplet::run(){
 #else
     emscripten_set_main_loop_arg([](void* arg){
         auto* p = static_cast<PApplet*>(arg);
+        // The browser calls this on every refresh of the screen, which can be 120 or
+        // 144 times a second: skip the ones that come before the next frame is due.
+        if (p->looping) {
+            static double next = 0;
+            double now = emscripten_get_now() / 1000.0;
+            if (now < next - 0.002) return;
+            next = (now - next > p->targetFrameTime ? now : next) + p->targetFrameTime;
+        }
         if(p->looping||p->redrawOnce){
             p->redrawOnce=false;
             if(p->defaultP3D){
