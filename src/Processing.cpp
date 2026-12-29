@@ -108,7 +108,7 @@ template<class... A> inline uint64_t processing_vertex(A&&...) { return 0; }
 namespace Processing { static bool lpLitOn();
                        static void lpLitForgetSent();
                        static void lpLitSolid(bool);
-                       static bool lpSeeThrough(); static bool lpLitSeeThrough();
+                       static bool lpSeeThrough(); static bool lpLitSeeThrough(); static void lpClipChanged();
                        static void lpSeeThroughBox(float, float, float); static void lpSeeThroughSphere(float, int, int);
                        static void lpLitFillChanged(float, float, float, float);
                        static void lpSetEye(float, float, float); }
@@ -117,6 +117,7 @@ using Processing::lpLitOn;
 using Processing::lpLitForgetSent;
 using Processing::lpLitSolid;
 using Processing::lpSeeThrough;
+using Processing::lpClipChanged;
 using Processing::lpLitSeeThrough;
 using Processing::lpSeeThroughBox;
 using Processing::lpSeeThroughSphere;
@@ -892,7 +893,9 @@ void PApplet::setStrokeFromColor(color c) {
 // renderer (JAVA2D) fills a polygon with the last fill, and each triangle or quad of the
 // explicit kinds with the fill at its last vertex.
 static int g_cppRendererKind = 0;
-static bool g_lpClipOn = false, g_lpDepthOff = false;  // cppmode-blend: clip() and hint(DISABLE_DEPTH_TEST) in effect
+static bool g_lpClipOn = false, g_lpDepthOff = false;
+static float g_lpClip[4] = {0, 0, 0, 0}, g_lpClipPx[4] = {0, 0, 0, 0};  // cppmode-litclip: x1, y1, x2, y2 in sketch units and in screen pixels
+// cppmode-blend: clip() and hint(DISABLE_DEPTH_TEST) in effect
 static bool cppBlendsVertexColors() { return g_cppRendererKind == P2D || g_cppRendererKind == P3D; }
 void PApplet::size(int w,int h){
     winWidth=w;winHeight=h;
@@ -2363,6 +2366,19 @@ static uint64_t lpSeeThroughMat() {
     }
     return m;
 }
+// The same, opaque: for shapes with their own colors under clip()
+static uint64_t lpOwnColorMat() {
+    static uint64_t m = 0;
+    if (!m && (m = processing_material_create_pbr())) {
+        processing_material_set_unlit(m, true);
+        processing_material_set_double_sided(m, true);
+        processing_material_set_float4(m, "base_color", 1, 1, 1, 1);
+    }
+    return m;
+}
+// cppmode-litclip: libprocessing's clip() doesn't reach meshes with a material of their own,
+// so their triangles are cut along the clip rectangle here.
+static void lpClipTris(::std::vector<LpShapeVert>& tri);
 // Triangles with their own colors in a standard (unlit) material, for what a custom shader can't
 // do in libprocessing: textures and see-through. Under lights() the light is worked out here at each
 // corner, which is where Java's P3D does it too. The material blends linear colors; cutting the
@@ -2371,18 +2387,22 @@ static void lpLitColor(LpShapeVert& q, const float* ambient);
 static void lpDrawTris(uint64_t gid, ::std::vector<LpShapeVert>& tri, uint64_t mat, bool uv, const float* ambient = nullptr) {
     if (!mat || tri.size() < 3) return;
     const bool lit = lpLitOn();
-    ::std::vector<float> buf;  // cppmode-geocache
     for (size_t k = 0; k + 2 < tri.size(); k += 3) {
         LpShapeVert *q = &tri[k], &A = q[0], &B = q[1], &C = q[2];
         float ux = B.x - A.x, uy = B.y - A.y, uz = B.z - A.z, wx = C.x - A.x, wy = C.y - A.y, wz = C.z - A.z;
         float nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
         float len = ::std::sqrt(nx * nx + ny * ny + nz * nz);
         if (len > 0) { nx /= len; ny /= len; nz /= len; } else { nx = 0; ny = 0; nz = 1; }
-        float step = 0;
         for (int i = 0; i < 3; i++) {
             if (!q[i].hasN) { q[i].nx = nx; q[i].ny = ny; q[i].nz = nz; }
             if (lit) lpLitColor(q[i], ambient);
         }
+    }
+    if (g_lpClipOn) { lpClipTris(tri); if (tri.empty()) return; }
+    ::std::vector<float> buf;  // cppmode-geocache
+    for (size_t k = 0; k + 2 < tri.size(); k += 3) {
+        const LpShapeVert *q = &tri[k], &A = q[0], &B = q[1], &C = q[2];
+        float step = 0;
         for (int i = 0; i < 3; i++) { const auto &a = q[i], &b = q[(i + 1) % 3]; step = ::std::max({step, ::std::fabs(a.r - b.r), ::std::fabs(a.g - b.g), ::std::fabs(a.b - b.b)}); }
         const int n = step < 0.08f || tri.size() > 1000 ? 1 : tri.size() > 200 ? 2 : 8;
         auto put = [&](int i, int j) {
@@ -2436,11 +2456,11 @@ static bool lpShapeDrawBlended(uint64_t gid, int kind, bool is3D, float cr, floa
         lpLitFillChanged(cr, cg, cb, ca);
         return true;
     }
-    if (is3D || !(seeThrough || g_lpClipOn || g_lpDepthOff)) mat = lpLitOn() ? lpLitBlendMat() : lpBlendMat();
-    if (is3D && seeThrough) {
+    if (is3D || !(seeThrough || (g_lpClipOn && !lpLitOn()) || g_lpDepthOff)) mat = lpLitOn() ? lpLitBlendMat() : lpBlendMat();
+    if (is3D && (seeThrough || (g_lpClipOn && !lpLitOn()))) {
         ::std::vector<LpShapeVert> tri;
         for (const auto& tr : t) for (int j : tr) tri.push_back(v[j]);
-        lpDrawTris(gid, tri, lpSeeThroughMat(), false);
+        lpDrawTris(gid, tri, seeThrough ? lpSeeThroughMat() : lpOwnColorMat(), false);
         return true;
     }
     if (!mat && is3D) return false;
@@ -3076,16 +3096,30 @@ void PApplet::shearY(float a)                   {if(_backend){_backend->shear_y(
 static float g_lpCam[9];  static bool g_lpCamSet = false;
 static int   g_lpProjKind = 0;  // 0 = Java default, 1 = perspective, 2 = ortho
 static float g_lpProj[6];
+static void cppmodeCamBasis(PApplet* a, float e[3], float x[3], float y[3], float z[3]);
+// libprocessing's ortho() puts what the camera looks at in the top left corner, one unit a pixel,
+// whatever its bounds are. Moving the camera to the left and top bounds puts it where Java does.
+static void lpSendCamera(uint64_t g) {
+    const float* v = g_lpCam;
+    float s[3] = {0, 0, 0};
+    if (g_lpProjKind == 2 && PApplet::g_papplet) {
+        float e[3], x[3], y[3], z[3]; cppmodeCamBasis(PApplet::g_papplet, e, x, y, z);
+        for (int i = 0; i < 3; i++) s[i] = x[i] * g_lpProj[0] + y[i] * g_lpProj[2];
+    }
+    processing_camera(g, v[0] + s[0], v[1] + s[1], v[2] + s[2], v[3] + s[0], v[4] + s[1], v[5] + s[2], v[6], v[7], v[8]);
+}
 static void cppmodeLpCamera(uint64_t g, float ex, float ey, float ez, float cx, float cy, float cz, float ux, float uy, float uz) {
     float v[9] = {ex, ey, ez, cx, cy, cz, ux, uy, uz}; for (int i = 0; i < 9; i++) g_lpCam[i] = v[i]; g_lpCamSet = true;
-    processing_camera(g, ex, ey, ez, cx, cy, cz, ux, uy, uz);
+    lpSendCamera(g);
 }
 static void cppmodeLpPerspective(uint64_t g, float fov, float aspect, float n, float f) {
     g_lpProjKind = 1; g_lpProj[0] = fov; g_lpProj[1] = aspect; g_lpProj[2] = n; g_lpProj[3] = f;
+    if (g_lpCamSet) lpSendCamera(g);
     processing_perspective(g, fov, aspect, n, f);
 }
 static void cppmodeLpOrtho(uint64_t g, float l, float r, float b, float t, float n, float f) {
     g_lpProjKind = 2; float v[6] = {l, r, b, t, n, f}; for (int i = 0; i < 6; i++) g_lpProj[i] = v[i];
+    if (g_lpCamSet) lpSendCamera(g);
     processing_ortho(g, l, r, b, t, n, f);
 }
 static void cppmodePrint4x4(const char* title, const float m[16]) {  // m is column-major
@@ -3104,6 +3138,59 @@ static void cppmodeCamBasis(PApplet* a, float e[3], float x[3], float y[3], floa
     float xl = ::std::sqrt(x[0]*x[0] + x[1]*x[1] + x[2]*x[2]); if (xl > 0) for (int i = 0; i < 3; i++) x[i] /= xl;
     y[0] = z[1]*x[2] - z[2]*x[1]; y[1] = z[2]*x[0] - z[0]*x[2]; y[2] = z[0]*x[1] - z[1]*x[0];
 }
+#ifdef CPPMODE_BACKEND_LIBPROCESSING
+// cppmode-litclip: where a point lands on the sketch, as x*w, y*w, w. Asking libprocessing (screenX)
+// would make it draw everything so far, each time.
+static void lpScreenPoint(PApplet* a, float px, float py, float pz, double o[3]) {
+    float P[3];
+    auto* be = static_cast<LibProcessingBackend*>(a->_backend);
+    be->model_point(px, py, pz, 1, P);
+    if (!a->defaultP3D || be->_cpp_saved_gid) { o[0] = P[0]; o[1] = P[1]; o[2] = 1; return; }  // 2D, and createGraphics() canvases
+    float e[3], x[3], y[3], z[3]; cppmodeCamBasis(a, e, x, y, z);
+    double c[3] = {0, 0, 0};
+    for (int i = 0; i < 3; i++) { const double d = (double)P[i] - e[i]; c[0] += x[i] * d; c[1] += y[i] * d; c[2] -= z[i] * d; }
+    if (g_lpProjKind == 2) { o[0] = c[0] - g_lpProj[0]; o[1] = c[1] - g_lpProj[2]; o[2] = 1; return; }  // see lpSendCamera
+    const double W = a->width, H = a->height;
+    const double fov = g_lpProjKind == 1 ? g_lpProj[0] : PI / 3.0, asp = g_lpProjKind == 1 ? g_lpProj[1] : W / H, f = 1 / ::std::tan(fov / 2);
+    o[0] = (c[0] * f / asp + c[2]) * W / 2; o[1] = (c[1] * f + c[2]) * H / 2; o[2] = c[2];
+}
+static void lpClipTris(::std::vector<LpShapeVert>& tri) {
+    PApplet* a = PApplet::g_papplet;
+    if (!a || !a->_backend) return;
+    struct Pt { LpShapeVert v; double s[3]; };
+    ::std::vector<LpShapeVert> out;
+    for (size_t k = 0; k + 2 < tri.size(); k += 3) {
+        ::std::vector<Pt> poly(3), next;
+        for (int i = 0; i < 3; i++) { poly[i].v = tri[k + i]; lpScreenPoint(a, tri[k + i].x, tri[k + i].y, tri[k + i].z, poly[i].s); }
+        for (int side = 0; side < 5 && !poly.empty(); side++) {  // in front of the camera, then the four sides
+            auto in = [&](const Pt& p) {
+                switch (side) {
+                    case 0: return p.s[2] - 0.01;
+                    case 1: return p.s[0] - g_lpClip[0] * p.s[2];
+                    case 2: return p.s[1] - g_lpClip[1] * p.s[2];
+                    case 3: return g_lpClip[2] * p.s[2] - p.s[0];
+                    default: return g_lpClip[3] * p.s[2] - p.s[1]; } };
+            next.clear();
+            for (size_t i = 0; i < poly.size(); i++) {
+                const Pt &p = poly[i], &q = poly[(i + 1) % poly.size()];
+                const double dp = in(p), dq = in(q);
+                if (dp >= 0) next.push_back(p);
+                if ((dp >= 0) == (dq >= 0)) continue;
+                const double t = dp / (dp - dq);
+                Pt m = p;
+                float LpShapeVert::* const f[] = {&LpShapeVert::x, &LpShapeVert::y, &LpShapeVert::z, &LpShapeVert::r, &LpShapeVert::g, &LpShapeVert::b, &LpShapeVert::a,
+                                                  &LpShapeVert::u, &LpShapeVert::v, &LpShapeVert::nx, &LpShapeVert::ny, &LpShapeVert::nz};
+                for (auto j : f) m.v.*j = (float)(p.v.*j + (q.v.*j - p.v.*j) * t);
+                for (int j = 0; j < 3; j++) m.s[j] = p.s[j] + (q.s[j] - p.s[j]) * t;
+                next.push_back(m);
+            }
+            poly.swap(next);
+        }
+        for (size_t i = 2; i < poly.size(); i++) { out.push_back(poly[0].v); out.push_back(poly[i - 1].v); out.push_back(poly[i].v); }
+    }
+    tri.swap(out);
+}
+#endif
 static void cppmodeCamMatrix(PApplet* a, float m[16]) {  // column-major view matrix
     float e[3], x[3], y[3], z[3]; cppmodeCamBasis(a, e, x, y, z);
     float v[16] = { x[0], y[0], z[0], 0,  x[1], y[1], z[1], 0,  x[2], y[2], z[2], 0,
@@ -3445,6 +3532,7 @@ struct PLights {
     mat_spec: vec4<f32>,
     mat_emissive: vec4<f32>,
     mat_ambient: vec4<f32>,
+    clip: vec4<f32>,
     l0_pos: vec4<f32>, l0_dir: vec4<f32>, l0_color: vec4<f32>, l0_spec: vec4<f32>, l0_fall: vec4<f32>,
     l1_pos: vec4<f32>, l1_dir: vec4<f32>, l1_color: vec4<f32>, l1_spec: vec4<f32>, l1_fall: vec4<f32>,
     l2_pos: vec4<f32>, l2_dir: vec4<f32>, l2_color: vec4<f32>, l2_spec: vec4<f32>, l2_fall: vec4<f32>,
@@ -3495,6 +3583,7 @@ fn light(acc: ptr<function, Acc>, p: vec4<f32>, d: vec4<f32>, c: vec4<f32>, s: v
 
 @fragment
 fn fragment(mesh: VertexOutput) -> @location(0) vec4<f32> {
+    if (plights.count.y > 0.5 && (any(mesh.position.xy < plights.clip.xy) || any(mesh.position.xy >= plights.clip.zw))) { discard; }  // cppmode-litclip
     let P = mesh.world_position.xyz;
     let V = normalize(plights.eye.xyz - P);
     // 2D shapes have no normals: face the camera, like P3D does for them
@@ -3536,7 +3625,8 @@ static LpLightSlot g_lpSlots[LP_MAX_LIGHTS];
 static float g_lpMatSpec[3] = {0, 0, 0}, g_lpMatShin = 1, g_lpMatEmis[3] = {0, 0, 0}, g_lpMatAmb[3] = {0, 0, 0};
 static bool  g_lpMatAmbSet = false;
 static float g_lpEye[3] = {0, 0, 0};  // camera position, set by camera()  // until ambient() is called, ambient follows the fill
-static ::std::map<::std::array<float, 15>, uint64_t> g_lpLitMats;
+static ::std::map<::std::array<float, 20>, uint64_t> g_lpLitMats;
+static ::std::map<uint64_t, uint64_t> g_lpClipMats;  // cppmode-litclip: those made for a clip() rectangle, and the frame they were last used in
 static uint64_t g_lpPbr = 0;  // the lit material currently selected
 static void lpUploadSlotRaw(uint64_t m, int i) {
     char nm[32];
@@ -3548,7 +3638,7 @@ static void lpUploadSlotRaw(uint64_t m, int i) {
 }
 // cppmode-lightcache: what each lit material last received, so unchanged lights
 // (the usual case: lights() every frame) cost nothing after the first frame
-struct LpUploaded { LpLightSlot slots[LP_MAX_LIGHTS]; bool valid[LP_MAX_LIGHTS] = {}; int count = -1; };
+struct LpUploaded { LpLightSlot slots[LP_MAX_LIGHTS]; bool valid[LP_MAX_LIGHTS] = {}; int count = -1; float clip = 0; };
 static ::std::map<uint64_t, LpUploaded> g_lpUploaded;
 static void lpUploadSlot(uint64_t m, int i) {
     LpUploaded& up = g_lpUploaded[m];
@@ -3559,7 +3649,7 @@ static void lpUploadSlot(uint64_t m, int i) {
 static void lpUploadCount(uint64_t m) {
     LpUploaded& up = g_lpUploaded[m];
     if (up.count == g_lpLightCount) return;
-    processing_material_set_float4(m, "count", (float)g_lpLightCount, 0, 0, 0);
+    processing_material_set_float4(m, "count", (float)g_lpLightCount, up.clip, 0, 0);
     up.count = g_lpLightCount;
 }
 // where a lit shape's fill comes from: its vertices, its vertices as screen colors that blend
@@ -3568,19 +3658,27 @@ enum { LP_FILL_VERTS = 0, LP_FILL_BLEND = 1, LP_FILL_MATERIAL = 2 };
 static uint64_t lpLitMatFor(float r, float g, float b, float a, int from = LP_FILL_VERTS) {
     if (g_lpLitFailed) return 0;
     const bool own = from == LP_FILL_MATERIAL;
-    ::std::array<float, 15> key{own ? 2 + r : (float)from, own ? g : 0, own ? b : 0, a,  // cppmode-litshare: fill comes from the vertices
+    ::std::array<float, 20> key{own ? 2 + r : (float)from, own ? g : 0, own ? b : 0, a,  // cppmode-litshare: fill comes from the vertices
         g_lpMatSpec[0], g_lpMatSpec[1], g_lpMatSpec[2], g_lpMatShin,
         g_lpMatEmis[0], g_lpMatEmis[1], g_lpMatEmis[2],
         g_lpMatAmb[0], g_lpMatAmb[1], g_lpMatAmb[2], g_lpMatAmbSet ? 1.0f : 0.0f};
+    if (g_lpClipOn) { key[15] = 1; for (int i = 0; i < 4; i++) key[16 + i] = g_lpClipPx[i]; }
     auto it = g_lpLitMats.find(key);
-    if (it != g_lpLitMats.end()) return it->second;
+    if (it != g_lpLitMats.end()) { if (g_lpClipOn) g_lpClipMats[it->second] = g_lpFrameNo; return it->second; }
     if (!g_lpLitShader) {
         g_lpLitShader = processing_shader_create(LP_PLIGHTS_SHADER);
         if (!g_lpLitShader) { const char* e = processing_check_error();
             fprintf(stderr, "[CppMode] lights: shader failed to compile: %s\n", e ? e : "(no message)");
             g_lpLitFailed = true; return 0; }
     }
-    uint64_t m = processing_material_create_custom(g_lpLitShader);
+    // a clip() rectangle that moves needs a new material every frame: take over one not used lately
+    uint64_t m = 0;
+    if (g_lpClipOn) for (auto k = g_lpLitMats.begin(); k != g_lpLitMats.end(); ++k) {
+        auto used = g_lpClipMats.find(k->second);
+        if (used == g_lpClipMats.end() || used->second + 3 > g_lpFrameNo) continue;
+        m = k->second; g_lpLitMats.erase(k); break;
+    }
+    if (!m) m = processing_material_create_custom(g_lpLitShader);
     if (!m) { const char* e = processing_check_error();
         fprintf(stderr, "[CppMode] lights: material failed: %s\n", e ? e : "(no message)");
         g_lpLitFailed = true; return 0; }
@@ -3590,6 +3688,7 @@ static uint64_t lpLitMatFor(float r, float g, float b, float a, int from = LP_FI
     processing_material_set_float4(m, "mat_spec", g_lpMatSpec[0], g_lpMatSpec[1], g_lpMatSpec[2], g_lpMatShin);
     processing_material_set_float4(m, "mat_emissive", g_lpMatEmis[0], g_lpMatEmis[1], g_lpMatEmis[2], (float)from);
     processing_material_set_float4(m, "mat_ambient", g_lpMatAmb[0], g_lpMatAmb[1], g_lpMatAmb[2], g_lpMatAmbSet ? 1.0f : 0.0f);
+    if (g_lpClipOn) { processing_material_set_float4(m, "clip", g_lpClipPx[0], g_lpClipPx[1], g_lpClipPx[2], g_lpClipPx[3]); g_lpUploaded[m].clip = 1; g_lpClipMats[m] = g_lpFrameNo; }
     for (int i = 0; i < g_lpLightCount; i++) lpUploadSlot(m, i);
     lpUploadCount(m);
     g_lpLitMats[key] = m;
@@ -3633,7 +3732,7 @@ static void lpLitColor(LpShapeVert& q, const float* ambient) {
         *c[k] = ::std::max(0.0f, ::std::min(1.0f, amb[k] * (g_lpMatAmbSet ? g_lpMatAmb[k] : ambient ? ambient[k] : *c[k]) + dif[k] * *c[k] + spe[k] * g_lpMatSpec[k] + g_lpMatEmis[k]));
 }
 // cppmode-litsee: under lights(), what is see-through goes through lpDrawTris; the lighting shader is opaque
-static bool lpSeeThrough() { PApplet* p = PApplet::g_papplet; return p && p->_backend && p->doFill && p->fillA < 1.0f && !p->activeShader; }
+static bool lpSeeThrough() { PApplet* p = PApplet::g_papplet; return p && (lpLitOn() || !g_lpDepthOff) && p->_backend && p->doFill && p->fillA < 1.0f && !p->activeShader; }
 static bool lpLitSeeThrough() { return lpLitOn() && lpSeeThrough(); }
 static void lpSeeThroughSolid(::std::vector<LpShapeVert>& tri) {
     PApplet* p = PApplet::g_papplet;
@@ -3674,6 +3773,12 @@ static void lpSeeThroughSphere(float r, int u, int v) {
         const uint32_t a = i * u + j, b = i * u + (j + 1) % u, c = a - u, d = b - u;
         if (i > 1) idx.insert(idx.end(), {a, c, d});
         if (i < v) idx.insert(idx.end(), {a, d, b});
+    }
+    if (g_lpClipOn) {
+        ::std::vector<LpShapeVert> tri;
+        for (uint32_t i : idx) { const float* f = &buf[i * 10]; LpShapeVert q{f[7], f[8], f[9], 0, 0, 0, 0}; q.nx = f[0]; q.ny = f[1]; q.nz = f[2]; tri.push_back(q); }
+        lpSeeThroughSolid(tri);
+        return;
     }
     const uint64_t gid = p->_backend->graphics_id(), mat = lpSeeThroughMat(), geo = mat ? lpGeoCached(buf, false, &idx) : 0;
     if (!geo) return;
@@ -3741,6 +3846,12 @@ static void lpLitSolid(bool begin) {
     if (begin) { if (uint64_t m = lpLitMatFor(pa->fillR, pa->fillG, pa->fillB, pa->fillA, LP_FILL_MATERIAL)) processing_material(pa->_backend->graphics_id(), m); }
     else { lpLitForgetSent(); lpLitFillChanged(pa->fillR, pa->fillG, pa->fillB, pa->fillA); }
 }
+// what is drawn next in this frame has another clip() rectangle, or none
+static void lpClipChanged() {
+    PApplet* pa = PApplet::g_papplet;
+    lpLitForgetSent();
+    if (pa) lpLitFillChanged(pa->fillR, pa->fillG, pa->fillB, pa->fillA);
+}
 static void lpLitRefresh() {
     PApplet* pa = PApplet::g_papplet;
     if (pa) lpLitFillChanged(pa->fillR, pa->fillG, pa->fillB, pa->fillA);
@@ -3750,8 +3861,9 @@ static void lpUnlit(uint64_t gid) {
     processing_pop_style(gid);
     g_lpLit = false;
 }
-static void lpLightsReset(uint64_t gid) {
-    lpUnlit(gid);
+static void lpLightsReset(uint64_t gid, bool midFrame = false) {
+    // a frame that ended with lights on would leave their material on the next frame's first shapes
+    if (g_lpLit) { lpUnlit(gid); if (!midFrame) { processing_reset_material(gid); lpLitForgetSent(); } }
     g_lpLightCount = 0;
     g_lpFalloff[0] = 1; g_lpFalloff[1] = 0; g_lpFalloff[2] = 0;
     g_lpLightSpec[0] = g_lpLightSpec[1] = g_lpLightSpec[2] = 0;
@@ -3761,11 +3873,12 @@ static void lpLightsReset(uint64_t gid) {
     if (g_lpAmbientSet) { processing_light_set_ambient(gid, lp_rgba(1, 1, 1, 1), 80.0f); g_lpAmbientSet = false; }
 }
 #else
-static void lpLightsReset(uint64_t) {}
+static void lpLightsReset(uint64_t, bool = false) {}
 static bool lpLitOn() { return false; }
 static void lpLitForgetSent() {}
 static void lpLitSolid(bool) {}
 static bool lpSeeThrough() { return false; }
+static void lpClipChanged() {}
 static bool lpLitSeeThrough() { return false; }
 static void lpSeeThroughBox(float, float, float) {}
 static void lpSeeThroughSphere(float, int, int) {}
@@ -3850,7 +3963,7 @@ void PApplet::lights() {
 void PApplet::noLights() {
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
     if (_backend) {
-        lpLightsReset(_backend->graphics_id()); return;  // also restores unlit fill
+        lpLightsReset(_backend->graphics_id(), true); return;  // also restores unlit fill
     }
 #endif
     glDisable(GL_LIGHTING);
@@ -5415,6 +5528,9 @@ void PApplet::clip(float x, float y, float w, float h) {
         }
         processing_clip(_backend->graphics_id(), x1 * s, y1 * s, (x2 - x1) * s, (y2 - y1) * s);
         g_lpClipOn = true;
+        const float r[4] = {x1, y1, x2, y2};
+        for (int i = 0; i < 4; i++) { g_lpClip[i] = r[i]; g_lpClipPx[i] = r[i] * s; }
+        lpClipChanged();
         return;
     }
 #endif
@@ -5424,7 +5540,7 @@ void PApplet::clip(float x, float y, float w, float h) {
 }
 
 void PApplet::noClip() {
-    if (_backend) { processing_no_clip(_backend->graphics_id()); g_lpClipOn = false; return; }  /* cppmode-clip */
+    if (_backend) { processing_no_clip(_backend->graphics_id()); g_lpClipOn = false; lpClipChanged(); return; }  /* cppmode-clip */
     glDisable(GL_SCISSOR_TEST);
 }
 
