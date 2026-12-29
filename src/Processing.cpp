@@ -105,16 +105,21 @@ template<class... A> inline uint64_t processing_vertex(A&&...) { return 0; }
 #include <map>
 #include <array>
 // defined with the light helpers inside namespace Processing
-namespace Processing { static uint64_t lpLitTexMatFor(uint64_t, float, float, float, float); static bool lpLitOn();
+namespace Processing { static bool lpLitOn();
                        static void lpLitForgetSent();
                        static void lpLitSolid(bool);
+                       static bool lpSeeThrough(); static bool lpLitSeeThrough();
+                       static void lpSeeThroughBox(float, float, float); static void lpSeeThroughSphere(float, int, int);
                        static void lpLitFillChanged(float, float, float, float);
                        static void lpSetEye(float, float, float); }
 using Processing::lpLitFillChanged;
-using Processing::lpLitTexMatFor;
 using Processing::lpLitOn;
 using Processing::lpLitForgetSent;
 using Processing::lpLitSolid;
+using Processing::lpSeeThrough;
+using Processing::lpLitSeeThrough;
+using Processing::lpSeeThroughBox;
+using Processing::lpSeeThroughSphere;
 using Processing::lpSetEye;
 // cppmode-texsmooth: smooth()/noSmooth() under libprocessing, applied once the backend exists
 static int g_lpMsaaWanted = -1;
@@ -1445,13 +1450,21 @@ void PApplet::line(float x1, float y1, float z1, float x2, float y2, float z2) {
     restoreLighting();
 }
 void PApplet::ellipse(float cx, float cy, float w, float h) {
+    if (_backend && lpLitSeeThrough()) {
+        float rx = w, ry = h;
+        resolveEllipse(cx, cy, rx, ry);
+        beginShape();
+        for (int i = 0; i < 64; i++) vertex(cx + rx * ::std::cos(TWO_PI * i / 64), cy + ry * ::std::sin(TWO_PI * i / 64));
+        endShape(CLOSE);
+        return;
+    }
     if (_backend) { _backend->ellipse(cx, cy, w, h); return; }
     float rx = w, ry = h;
     resolveEllipse(cx, cy, rx, ry);
     drawEllipseGeom(cx, cy, rx, ry);
 }
 
-void PApplet::circle(float cx, float cy, float diameter) { if (_backend) { _backend->circle(cx, cy, diameter); return; }
+void PApplet::circle(float cx, float cy, float diameter) { if (_backend && !lpLitSeeThrough()) { _backend->circle(cx, cy, diameter); return; }
     ellipse(cx, cy, diameter, diameter);
 }
 
@@ -1500,6 +1513,7 @@ void PApplet::arc(float cx, float cy, float w, float h, float startAngle, float 
 }
 void PApplet::rect(float x, float y, float w, float h) {
     resolveRect(x, y, w, h);
+    if (_backend && lpLitSeeThrough()) { quad(x, y, x + w, y, x + w, y + h, x, y + h); return; }
     if (_backend) { _backend->rect(x, y, w, h); return; }
 
     if (doFill) {
@@ -1619,8 +1633,9 @@ void PApplet::rect(float x,float y,float w,float h,float tl,float tr,float br,fl
     endShape(CLOSE);
 }
 
-void PApplet::square(float x,float y,float s){ if (_backend) { _backend->square(x, y, s); return; }rect(x,y,s,s);}
+void PApplet::square(float x,float y,float s){ if (_backend && !lpLitSeeThrough()) { _backend->square(x, y, s); return; }rect(x,y,s,s);}
 void PApplet::triangle(float x1, float y1, float x2, float y2, float x3, float y3) {
+    if (_backend && lpLitSeeThrough()) { beginShape(TRIANGLES); vertex(x1, y1); vertex(x2, y2); vertex(x3, y3); endShape(); return; }
     if (_backend) { _backend->triangle(x1,y1,x2,y2,x3,y3); return; }
     if (doFill) {
         applyFill();
@@ -1643,6 +1658,7 @@ void PApplet::triangle(float x1, float y1, float x2, float y2, float x3, float y
 }
 void PApplet::quad(float x1, float y1, float x2, float y2,
           float x3, float y3, float x4, float y4){
+    if (_backend && lpLitSeeThrough()) { beginShape(QUADS); vertex(x1, y1); vertex(x2, y2); vertex(x3, y3); vertex(x4, y4); endShape(); return; }
     if (_backend) { _backend->quad(x1,y1,x2,y2,x3,y3,x4,y4); return; }
 
     if (doFill) {
@@ -1765,7 +1781,7 @@ void main(){
 
 void PApplet::box(float s){if(_backend){box(s,s,s);return;}box(s,s,s);}
 void PApplet::box(float bw,float bh,float bd){
-    if(_backend){lpLitSolid(true);_backend->box(bw,bh,bd);lpLitSolid(false);return;}
+    if(_backend){if(lpSeeThrough()){lpSeeThroughBox(bw,bh,bd);return;}lpLitSolid(true);_backend->box(bw,bh,bd);lpLitSolid(false);return;}
     {
         GLint curFbo=0; glGetIntegerv(GL_FRAMEBUFFER_BINDING,&curFbo);
         GLboolean depthOn = glIsEnabled(GL_DEPTH_TEST);
@@ -1827,7 +1843,7 @@ void PApplet::box(float bw,float bh,float bd){
     }
 }
 void PApplet::sphere(float r){
-    if(_backend){lpLitSolid(true);_backend->sphere(r);lpLitSolid(false);return;}
+    if(_backend){if(lpSeeThrough()){lpSeeThroughSphere(r,::std::max(sphereRes,3),::std::max(sphereRes,2));return;}lpLitSolid(true);_backend->sphere(r);lpLitSolid(false);return;}
     int stacks=sphereRes, slices=sphereRes;
     if(doFill){
         // Use Phong (per-pixel) shading when lighting is on for smooth highlights
@@ -1914,7 +1930,7 @@ void PApplet::sphere(float r){
 // depends on how the shape is cut up, so this cuts it like Java's P2D/P3D do: explicit kinds the
 // way PGraphicsOpenGL does, polygons in left-to-right monotone pieces like the GLU tessellator
 // (holes included).
-struct ShapePt { float x, y, z; int ring; };  // ring: 0 the outline, 1.. its contours
+struct ShapePt { float x, y, z; int ring; float r = 1, g = 1, b = 1, a = 1; };  // ring: 0 the outline, 1.. its contours
 typedef ::std::vector<::std::array<int, 3>> ShapeTris;
 static void shapeMonotoneTris(const ::std::vector<::std::array<double, 2>>& P, const ::std::vector<int>& f, ShapeTris& out) {
     int n = (int)f.size();
@@ -2045,7 +2061,115 @@ static bool shapePolygonTris(const ::std::vector<ShapePt>& v, ShapeTris& out) {
     out = tris;
     return true;
 }
-static bool shapeTris(int kind, const ::std::vector<ShapePt>& v, ShapeTris& t) {
+// An outline that crosses itself: cut it where it crosses, then fill every piece it winds around,
+// like Java (the middle of a five-pointed star drawn in one go is filled). Adds the crossing
+// points to v, colored from both lines.
+static bool shapeCrosses(const ::std::vector<ShapePt>& v) {
+    const int n = (int)v.size();
+    if (n < 5 || n > 600) return false;
+    for (int i = 0; i < n; i++) {
+        const auto &a = v[i], &b = v[(i + 1) % n];
+        const float x0 = ::std::min(a.x, b.x), x1 = ::std::max(a.x, b.x), y0 = ::std::min(a.y, b.y), y1 = ::std::max(a.y, b.y);
+        for (int j = i + 2; j < n; j++) {
+            const auto &c = v[j], &d = v[(j + 1) % n];
+            if ((c.x < x0 && d.x < x0) || (c.x > x1 && d.x > x1) || (c.y < y0 && d.y < y0) || (c.y > y1 && d.y > y1)) continue;
+            auto side = [](const ShapePt& p, const ShapePt& q, const ShapePt& r) { return ((double)q.x - p.x) * ((double)r.y - p.y) - ((double)q.y - p.y) * ((double)r.x - p.x); };
+            if (side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0) return true;
+        }
+    }
+    return false;
+}
+static bool shapeCrossingTris(::std::vector<ShapePt>& v, ShapeTris& out) {
+    const int n = (int)v.size();
+    if (n < 3 || n > 600) return false;
+    for (const auto& q : v) if (q.ring) return false;
+    const ::std::vector<ShapePt> line = v;
+    double lo[2] = {v[0].x, v[0].y}, hi[2] = {v[0].x, v[0].y};
+    for (const auto& q : v) { lo[0] = ::std::min(lo[0], (double)q.x); hi[0] = ::std::max(hi[0], (double)q.x); lo[1] = ::std::min(lo[1], (double)q.y); hi[1] = ::std::max(hi[1], (double)q.y); }
+    const double cell = ::std::max(hi[0] - lo[0], hi[1] - lo[1]) * 1e-5;
+    if (!(cell > 0)) return false;
+    v.clear();
+    ::std::map<::std::pair<long long, long long>, int> nodes;  // points closer than a cell are one
+    auto node = [&](const ShapePt& q) {
+        const long long x = ::std::llround((q.x - lo[0]) / cell), y = ::std::llround((q.y - lo[1]) / cell);
+        for (long long i = x - 1; i <= x + 1; i++) for (long long j = y - 1; j <= y + 1; j++) { auto it = nodes.find({i, j}); if (it != nodes.end()) return it->second; }
+        v.push_back(q); nodes[{x, y}] = (int)v.size() - 1;
+        return (int)v.size() - 1; };
+    auto mix = [](const ShapePt& p, const ShapePt& q, float t) {
+        auto m = [t](float a, float b) { return a + (b - a) * t; };
+        return ShapePt{m(p.x, q.x), m(p.y, q.y), m(p.z, q.z), 0, m(p.r, q.r), m(p.g, q.g), m(p.b, q.b), m(p.a, q.a)}; };
+    ::std::vector<::std::vector<::std::pair<double, int>>> on(n);  // along each line: where, which point
+    ::std::vector<int> corner(n);
+    for (int i = 0; i < n; i++) { const int k = corner[i] = node(line[i]); on[i].push_back({0.0, k}); on[(i + n - 1) % n].push_back({1.0, k}); }
+    for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++) {
+        const auto &a = line[i], &b = line[(i + 1) % n], &c = line[j], &d = line[(j + 1) % n];
+        if (::std::max(a.x, b.x) + cell < ::std::min(c.x, d.x) || ::std::max(c.x, d.x) + cell < ::std::min(a.x, b.x)
+         || ::std::max(a.y, b.y) + cell < ::std::min(c.y, d.y) || ::std::max(c.y, d.y) + cell < ::std::min(a.y, b.y)) continue;
+        // corners that lie on the other line
+        auto touch = [&](const ShapePt& p, const ShapePt& q, const ShapePt& r, int k, int l) {
+            const double dx = q.x - p.x, dy = q.y - p.y, len = ::std::sqrt(dx * dx + dy * dy);
+            if (!(len > 0)) return;
+            const double t = ((r.x - p.x) * dx + (r.y - p.y) * dy) / (len * len);
+            if (t > 0 && t < 1 && ::std::fabs(dx * (r.y - p.y) - dy * (r.x - p.x)) / len < cell) on[k].push_back({t, corner[l]}); };
+        touch(a, b, c, i, j); touch(a, b, d, i, (j + 1) % n); touch(c, d, a, j, i); touch(c, d, b, j, (i + 1) % n);
+        const double rx = b.x - a.x, ry = b.y - a.y, sx = d.x - c.x, sy = d.y - c.y, det = rx * sy - ry * sx;
+        if (det == 0) continue;
+        const double t = ((c.x - a.x) * sy - (c.y - a.y) * sx) / det, u = ((c.x - a.x) * ry - (c.y - a.y) * rx) / det;
+        if (t <= 0 || t >= 1 || u <= 0 || u >= 1) continue;
+        const int k = node(mix(mix(a, b, (float)t), mix(c, d, (float)u), 0.5f));
+        on[i].push_back({t, k}); on[j].push_back({u, k});
+        if (v.size() > 3000) return false;
+    }
+    ::std::vector<::std::vector<int>> to(v.size());
+    auto join = [&](int a, int b) { if (a != b && ::std::find(to[a].begin(), to[a].end(), b) == to[a].end()) { to[a].push_back(b); to[b].push_back(a); } };
+    for (auto& l : on) { ::std::sort(l.begin(), l.end()); for (size_t i = 1; i < l.size(); i++) join(l[i - 1].second, l[i].second); }
+    ::std::set<::std::pair<int, int>> seen;
+    out.clear();
+    bool whole = true;
+    auto fill = [&](const ::std::vector<int>& face) {
+        if (face.size() < 3) return;
+        double area = 0;
+        ::std::vector<ShapePt> pts; ShapeTris t;
+        const int m = (int)face.size();
+        for (int i = 0; i < m; i++) {
+            const auto &a = v[face[i]], &b = v[face[(i + 1) % m]], &p = v[face[(i + m - 1) % m]];
+            area += (double)(a.x - v[face[0]].x) * (b.y - v[face[0]].y) - (double)(b.x - v[face[0]].x) * (a.y - v[face[0]].y);
+            pts.push_back({a.x, a.y, 0, 0});
+            if (::std::count(face.begin(), face.end(), face[i]) > 1) {  // the piece touches itself here: pull the corner in a hair
+                const double go = ::std::atan2(b.y - a.y, b.x - a.x); double in = ::std::atan2(p.y - a.y, p.x - a.x) - go;
+                if (in <= 0) in += 6.2831853071795864769;
+                pts.back().x += (float)(::std::cos(go + in / 2) * cell * 0.3); pts.back().y += (float)(::std::sin(go + in / 2) * cell * 0.3);
+            }
+        }
+        if (area <= m * cell * cell) return;  // the outside, or nothing
+        if (!shapePolygonTris(pts, t) || t.empty()) { whole = false; return; }
+        const auto* best = &t[0]; double big = 0;
+        for (const auto& r : t) { const auto &a = pts[r[0]], &b = pts[r[1]], &c = pts[r[2]];
+            const double k = ::std::fabs(((double)b.x - a.x) * ((double)c.y - a.y) - ((double)b.y - a.y) * ((double)c.x - a.x)); if (k > big) { big = k; best = &r; } }
+        const double px = ((double)pts[(*best)[0]].x + pts[(*best)[1]].x + pts[(*best)[2]].x) / 3, py = ((double)pts[(*best)[0]].y + pts[(*best)[1]].y + pts[(*best)[2]].y) / 3;
+        int wind = 0;
+        for (int i = 0; i < n; i++) { const auto &a = line[i], &b = line[(i + 1) % n];
+            if ((a.y <= py) == (b.y <= py)) continue;
+            if (a.x + (py - a.y) / ((double)b.y - a.y) * ((double)b.x - a.x) > px) wind += b.y > a.y ? 1 : -1; }
+        if (wind) for (const auto& r : t) out.push_back({face[r[0]], face[r[1]], face[r[2]]}); };
+    for (int a0 = 0; a0 < (int)to.size(); a0++) for (int b0 : to[a0]) {
+        ::std::vector<int> face;
+        for (int a = a0, b = b0; seen.insert({a, b}).second; ) {  // around one piece, inside on the left
+            face.push_back(a);
+            const double back = ::std::atan2(v[a].y - v[b].y, v[a].x - v[b].x); double best = 1e9; int c = a;
+            for (int k : to[b]) {
+                double w = back - ::std::atan2(v[k].y - v[b].y, v[k].x - v[b].x);
+                if (k == a) w = 6.2831853071795864769; else if (w <= 0) w += 6.2831853071795864769;
+                if (w < best) { best = w; c = k; }
+            }
+            a = b; b = c;
+        }
+        fill(face);
+    }
+    return whole && !out.empty();
+}
+// v can gain points
+static bool shapeTris(int kind, ::std::vector<ShapePt>& v, ShapeTris& t) {
     int n = (int)v.size();
     t.clear();
     if (kind == TRIANGLES)           for (int i = 0; i + 2 < n; i += 3) t.push_back({i, i + 1, i + 2});
@@ -2057,7 +2181,7 @@ static bool shapeTris(int kind, const ::std::vector<ShapePt>& v, ShapeTris& t) {
     else if (kind == QUAD_STRIP)     for (int i = 0; i + 3 < n; i += 2) {
         t.push_back({i, i + 1, i + 2}); t.push_back({i + 1, i + 3, i + 2}); }
     else if (kind == POINTS || kind == LINES) return false;
-    else return shapePolygonTris(v, t);
+    else return shapePolygonTris(v, t) || shapeCrossingTris(v, t);
     return !t.empty();
 }
 
@@ -2106,8 +2230,8 @@ static void lpFrameGeosFree() {
     }
 }
 // data per vertex: normal (3), color (4), uv (2, only when hasUV), position (3)
-static uint64_t lpGeoCached(const ::std::vector<float>& d, bool hasUV) {
-    uint64_t h = 1469598103934665603ull ^ (hasUV ? 0x9e3779b97f4a7c15ull : 0);
+static uint64_t lpGeoCached(const ::std::vector<float>& d, bool hasUV, const ::std::vector<uint32_t>* idx = nullptr) {
+    uint64_t h = 1469598103934665603ull ^ (hasUV ? 0x9e3779b97f4a7c15ull : 0) ^ (idx ? idx->size() * 0x100000001ull : 0);
     const unsigned char* bytes = reinterpret_cast<const unsigned char*>(d.data());
     for (size_t i = 0; i < d.size() * sizeof(float); i++) { h ^= bytes[i]; h *= 1099511628211ull; }
     auto it = g_lpGeoCache.find(h);
@@ -2126,6 +2250,7 @@ static uint64_t lpGeoCached(const ::std::vector<float>& d, bool hasUV) {
         const float* pos = q + (hasUV ? 9 : 7);
         processing_geometry_vertex(geo, pos[0], pos[1], pos[2]);
     }
+    if (idx) for (uint32_t i : *idx) processing_geometry_index(geo, i);
     if (it != g_lpGeoCache.end()) g_lpFrameGeos.push_back(geo);  // hash collision: just this frame
     else g_lpGeoCache[h] = {geo, g_lpFrameNo, d, hasUV};
     return geo;
@@ -2226,7 +2351,7 @@ fn fragment(mesh: VertexOutput) -> @location(0) vec4<f32> {
     return m;
 }
 // See-through 3D shapes: libprocessing draws a see-through custom material behind the background,
-// so these use a standard one. It blends linear colors, which the caller makes up for.
+// so these use a standard one.
 static uint64_t lpSeeThroughMat() {
     static uint64_t m = 0;
     if (!m && (m = processing_material_create_pbr())) {
@@ -2234,8 +2359,48 @@ static uint64_t lpSeeThroughMat() {
         processing_material_set_double_sided(m, true);
         processing_material_set_float4(m, "base_color", 1, 1, 1, 1);
         processing_material_set_alpha_mode(m, 2, 0.5f);
+        processing_material_set_depth_write(m, true);  // like Java: what is behind and comes later is hidden
     }
     return m;
+}
+// Triangles with their own colors in a standard (unlit) material, for what a custom shader can't
+// do in libprocessing: textures and see-through. Under lights() the light is worked out here at each
+// corner, which is where Java's P3D does it too. The material blends linear colors; cutting the
+// triangles up brings that close to Java's screen colors.
+static void lpLitColor(LpShapeVert& q, const float* ambient);
+static void lpDrawTris(uint64_t gid, ::std::vector<LpShapeVert>& tri, uint64_t mat, bool uv, const float* ambient = nullptr) {
+    if (!mat || tri.size() < 3) return;
+    const bool lit = lpLitOn();
+    ::std::vector<float> buf;  // cppmode-geocache
+    for (size_t k = 0; k + 2 < tri.size(); k += 3) {
+        LpShapeVert *q = &tri[k], &A = q[0], &B = q[1], &C = q[2];
+        float ux = B.x - A.x, uy = B.y - A.y, uz = B.z - A.z, wx = C.x - A.x, wy = C.y - A.y, wz = C.z - A.z;
+        float nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+        float len = ::std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (len > 0) { nx /= len; ny /= len; nz /= len; } else { nx = 0; ny = 0; nz = 1; }
+        float step = 0;
+        for (int i = 0; i < 3; i++) {
+            if (!q[i].hasN) { q[i].nx = nx; q[i].ny = ny; q[i].nz = nz; }
+            if (lit) lpLitColor(q[i], ambient);
+        }
+        for (int i = 0; i < 3; i++) { const auto &a = q[i], &b = q[(i + 1) % 3]; step = ::std::max({step, ::std::fabs(a.r - b.r), ::std::fabs(a.g - b.g), ::std::fabs(a.b - b.b)}); }
+        const int n = step < 0.08f || tri.size() > 1000 ? 1 : tri.size() > 200 ? 2 : 8;
+        auto put = [&](int i, int j) {
+            auto mix = [&](float a, float b, float c) { return (a * (n - i - j) + b * i + c * j) / n; };
+            buf.insert(buf.end(), {mix(A.nx, B.nx, C.nx), mix(A.ny, B.ny, C.ny), mix(A.nz, B.nz, C.nz),
+                lpSrgbToLinear(mix(A.r, B.r, C.r)), lpSrgbToLinear(mix(A.g, B.g, C.g)), lpSrgbToLinear(mix(A.b, B.b, C.b)), mix(A.a, B.a, C.a)});
+            if (uv) buf.insert(buf.end(), {mix(A.u, B.u, C.u), mix(A.v, B.v, C.v)});
+            buf.insert(buf.end(), {mix(A.x, B.x, C.x), mix(A.y, B.y, C.y), mix(A.z, B.z, C.z)}); };
+        for (int i = 0; i < n; i++) for (int j = 0; i + j < n; j++) {
+            put(i, j); put(i + 1, j); put(i, j + 1);
+            if (i + j + 1 < n) { put(i + 1, j); put(i + 1, j + 1); put(i, j + 1); }
+        }
+    }
+    uint64_t geo = lpGeoCached(buf, uv);
+    if (!geo) return;
+    processing_material(gid, mat);
+    processing_model(gid, geo);
+    processing_reset_material(gid);
 }
 static uint64_t lpLitBlendMat();
 static void lpFillNow(uint64_t gid, float r, float g, float b, float a) {
@@ -2248,17 +2413,36 @@ static bool lpMixedFills() {
 }
 // The fill only. false: this shape can't be blended, draw it in one color.
 static bool lpShapeDrawBlended(uint64_t gid, int kind, bool is3D, float cr, float cg, float cb, float ca) {
-    const auto& v = g_lpShape;
+    ::std::vector<LpShapeVert> v = g_lpShape;
     ::std::vector<ShapePt> pts;
-    for (const auto& q : v) pts.push_back({q.x, q.y, q.z, q.ring});
+    for (const auto& q : v) pts.push_back({q.x, q.y, q.z, q.ring, q.r, q.g, q.b, q.a});
     ShapeTris t;
     if (!shapeTris(kind, pts, t)) return false;
+    if (pts.size() != v.size() || kind == -1) {  // the shape crosses itself: new points
+        bool same = pts.size() == v.size();
+        for (size_t i = 0; same && i < v.size(); i++) same = pts[i].x == v[i].x && pts[i].y == v[i].y;
+        if (!same) { v.clear(); for (const auto& q : pts) v.push_back({q.x, q.y, q.z, q.r, q.g, q.b, q.a}); }
+    }
     bool seeThrough = false;
     for (const auto& q : v) if (q.a < 1.0f) seeThrough = true;
     uint64_t mat = 0;
     // meshes with a material of their own don't know about clip() or hint(DISABLE_DEPTH_TEST), and
     // see-through ones aren't kept in drawing order. Flat shapes then go as small triangles of one color each.
-    if (is3D || !(seeThrough || g_lpClipOn || g_lpDepthOff)) mat = lpLitOn() ? lpLitBlendMat() : seeThrough ? lpSeeThroughMat() : lpBlendMat();
+    if (seeThrough && lpLitOn()) {
+        ::std::vector<LpShapeVert> tri;
+        for (const auto& tr : t) for (int j : tr) tri.push_back(v[j]);
+        lpDrawTris(gid, tri, lpSeeThroughMat(), false);
+        lpLitForgetSent();
+        lpLitFillChanged(cr, cg, cb, ca);
+        return true;
+    }
+    if (is3D || !(seeThrough || g_lpClipOn || g_lpDepthOff)) mat = lpLitOn() ? lpLitBlendMat() : lpBlendMat();
+    if (is3D && seeThrough) {
+        ::std::vector<LpShapeVert> tri;
+        for (const auto& tr : t) for (int j : tr) tri.push_back(v[j]);
+        lpDrawTris(gid, tri, lpSeeThroughMat(), false);
+        return true;
+    }
     if (!mat && is3D) return false;
     if (mat) {
         ::std::vector<float> buf;  // cppmode-geocache
@@ -2268,18 +2452,6 @@ static bool lpShapeDrawBlended(uint64_t gid, int kind, bool is3D, float cr, floa
             float nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
             float len = ::std::sqrt(nx * nx + ny * ny + nz * nz);
             if (len > 0) { nx /= len; ny /= len; nz /= len; } else { nx = 0; ny = 0; nz = 1; }
-            if (seeThrough && !lpLitOn()) {  // small triangles with linear colors, close to blending screen colors
-                const int n = t.size() > 64 ? 2 : 8;
-                auto put = [&](int i, int j) {
-                    auto mix = [&](float a, float b, float c) { return (a * (n - i - j) + b * i + c * j) / n; };
-                    buf.insert(buf.end(), {nx, ny, nz, lpSrgbToLinear(mix(A.r, B.r, C.r)), lpSrgbToLinear(mix(A.g, B.g, C.g)), lpSrgbToLinear(mix(A.b, B.b, C.b)),
-                                           mix(A.a, B.a, C.a), mix(A.x, B.x, C.x), mix(A.y, B.y, C.y), mix(A.z, B.z, C.z)}); };
-                for (int i = 0; i < n; i++) for (int j = 0; i + j < n; j++) {
-                    put(i, j); put(i + 1, j); put(i, j + 1);
-                    if (i + j + 1 < n) { put(i + 1, j); put(i + 1, j + 1); put(i, j + 1); }
-                }
-                continue;
-            }
             for (int j : tr) {
                 const auto& q = v[j];
                 if (q.hasN) buf.insert(buf.end(), {q.nx, q.ny, q.nz}); else buf.insert(buf.end(), {nx, ny, nz});
@@ -2344,55 +2516,39 @@ static void lpShapeDrawPieces(uint64_t gid, float cr, float cg, float cb, float 
 }
 // cppmode-texsmooth: a textured shape is one mesh with UVs, drawn with an unlit
 // material holding the image; tint() colors it like Java (fill is ignored)
+// cppmode-littex: under lights() too, since libprocessing's custom shaders can't take textures
 static void lpShapeDrawTex(uint64_t gid, int kind, bool doTint, float tr, float tg, float tb, float ta) {
     const auto& v = g_lpShape;
     int n = (int)v.size();
-    ::std::vector<::std::array<int, 3>> t;
-    if (kind == TRIANGLES)           for (int i = 0; i + 2 < n; i += 3) t.push_back({i, i + 1, i + 2});
-    else if (kind == TRIANGLE_STRIP) for (int i = 2; i < n; i++) {
-        if (i % 2) t.push_back({i - 1, i - 2, i}); else t.push_back({i - 2, i - 1, i}); }
-    else if (kind == QUADS)          for (int i = 0; i + 3 < n; i += 4) {
-        t.push_back({i, i + 1, i + 2}); t.push_back({i, i + 2, i + 3}); }
-    else if (kind == QUAD_STRIP)     for (int i = 0; i + 3 < n; i += 2) {
-        t.push_back({i, i + 1, i + 3}); t.push_back({i, i + 3, i + 2}); }
-    else                             for (int i = 2; i < n; i++) t.push_back({0, i - 1, i});
+    ::std::vector<ShapePt> pts;
+    for (const auto& q : v) pts.push_back({q.x, q.y, q.z, 0});
+    ShapeTris t;
+    if ((kind == -1 || kind == CLOSE) ? !shapePolygonTris(pts, t) : !shapeTris(kind, pts, t)) {
+        t.clear();
+        for (int i = 2; i < n; i++) t.push_back({0, i - 1, i});
+    }
     if (t.empty()) return;
     if (!doTint) { tr = tg = tb = ta = 1.0f; }
-    static ::std::map<::std::tuple<uint64_t, float, float, float, float, bool>, uint64_t> mats;
-    auto key = ::std::make_tuple(g_lpTexImg, tr, tg, tb, ta, g_lpTexAlpha);
-    uint64_t mat = lpLitOn() ? lpLitTexMatFor(g_lpTexImg, tr, tg, tb, ta) : 0;  // cppmode-littex
-    auto it = mats.find(key);
-    if (mat) {}
-    else if (it != mats.end()) mat = it->second;
-    else {
+    static ::std::map<::std::pair<uint64_t, bool>, uint64_t> mats;
+    const bool seeThrough = g_lpTexAlpha || ta < 1.0f;
+    uint64_t& mat = mats[{g_lpTexImg, seeThrough}];
+    if (!mat) {
         mat = processing_material_create_pbr();
         if (!mat) return;
         processing_material_set_unlit(mat, true);
         processing_material_set_double_sided(mat, true);
         processing_material_set_texture(mat, "texture", g_lpTexImg);
-        processing_material_set_float4(mat, "base_color", tr, tg, tb, ta);
-        if (g_lpTexAlpha || ta < 1.0f) processing_material_set_alpha_mode(mat, 2, 0.5f);
-        mats[key] = mat;
+        processing_material_set_float4(mat, "base_color", 1, 1, 1, 1);
+        if (seeThrough) processing_material_set_alpha_mode(mat, 2, 0.5f);
     }
-    ::std::vector<float> buf;  // cppmode-geocache
-    for (const auto& tri : t) {
-        const auto &A = v[tri[0]], &B = v[tri[1]], &C = v[tri[2]];
-        float ux = B.x - A.x, uy = B.y - A.y, uz = B.z - A.z;
-        float wx = C.x - A.x, wy = C.y - A.y, wz = C.z - A.z;
-        float nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
-        float len = ::std::sqrt(nx * nx + ny * ny + nz * nz);
-        if (len > 0) { nx /= len; ny /= len; nz /= len; } else { nx = 0; ny = 0; nz = 1; }
-        for (int j : tri) {
-            const auto& q = v[j];
-            if (q.hasN) buf.insert(buf.end(), {q.nx, q.ny, q.nz}); else buf.insert(buf.end(), {nx, ny, nz});
-            buf.insert(buf.end(), {1.0f, 1.0f, 1.0f, 1.0f, q.u, q.v, q.x, q.y, q.z});
-        }
-    }
-    uint64_t geo = lpGeoCached(buf, true);
-    if (!geo) return;
-    processing_material(gid, mat);
-    processing_model(gid, geo);
-    processing_reset_material(gid);
+    ::std::vector<LpShapeVert> tri;
+    for (const auto& r : t) for (int j : r) { tri.push_back(v[j]); auto& q = tri.back(); q.r = tr; q.g = tg; q.b = tb; q.a = ta; }
+    PApplet* p = PApplet::g_papplet;
+    // in Java a texture takes its ambient color from fill(), and the rest from tint()
+    const float amb[3] = {p ? p->fillR : 1, p ? p->fillG : 1, p ? p->fillB : 1};
+    lpDrawTris(gid, tri, mat, true, amb);
+    lpLitForgetSent();
+    if (p) lpLitFillChanged(p->fillR, p->fillG, p->fillB, p->fillA);
 }
 #else
 static void lpFrameGeosFree() {}
@@ -2517,24 +2673,26 @@ void PApplet::endContour()  {
     inContour=false; contourVerts.clear();}
 
 // cppmode-blend: OpenGL fill of a shape whose vertices have different fills, cut into the same
-// triangles as Java. false: one color, the default renderer, or a shape that crosses itself.
+// triangles as Java, and of polygons that cross themselves. false: nothing special about it.
 template <class F>
-static bool glBlendedFill(F applyFill, int kind, const ::std::vector<::std::array<float,3>>& verts, const ::std::vector<::std::array<float,4>>& cols) {
-    if (!cppBlendsVertexColors() || cols.size() != verts.size() || g_glContourCols.size() != g_glContours.size()) return false;
-    ::std::vector<ShapePt> pts; ::std::vector<::std::array<float,4>> k = cols;
-    for (const auto& v : verts) pts.push_back({v[0], v[1], v[2], 0});
-    if (kind == -1) for (size_t r = 0; r < g_glContours.size(); r++) for (size_t i = 0; i < g_glContours[r].size(); i++) {
-        const auto& v = g_glContours[r][i]; pts.push_back({v[0], v[1], v[2], (int)r + 1}); k.push_back(g_glContourCols[r][i]); }
+static bool glBlendedFill(F applyFill, const ::std::array<float,4>& now, int kind, const ::std::vector<::std::array<float,3>>& verts, const ::std::vector<::std::array<float,4>>& cols) {
+    const bool blends = cppBlendsVertexColors();
+    if ((!blends && kind != -1) || cols.size() != verts.size() || g_glContourCols.size() != g_glContours.size()) return false;
+    ::std::vector<ShapePt> pts;
+    auto add = [&](const ::std::array<float,3>& v, int ring, const ::std::array<float,4>& c) { pts.push_back({v[0], v[1], v[2], ring, c[0], c[1], c[2], c[3]}); };
+    for (size_t i = 0; i < verts.size(); i++) add(verts[i], 0, blends ? cols[i] : now);
+    if (kind == -1) for (size_t r = 0; r < g_glContours.size(); r++) for (size_t i = 0; i < g_glContours[r].size(); i++) add(g_glContours[r][i], (int)r + 1, blends ? g_glContourCols[r][i] : now);
     bool mixed = false;
-    for (const auto& c : k) if (c != k[0]) { mixed = true; break; }
+    for (const auto& q : pts) if (q.r != pts[0].r || q.g != pts[0].g || q.b != pts[0].b || q.a != pts[0].a) { mixed = true; break; }
     ShapeTris t;
-    if (!mixed || !shapeTris(kind, pts, t)) return false;
+    if (!mixed && (kind != -1 || !g_glContours.empty() || !shapeCrosses(pts))) return false;
+    if (!shapeTris(kind, pts, t)) return false;
     glDisable(GL_CULL_FACE);
     if (kind != -1) { glEnable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(1.0f, 1.0f); }  // as in endShape()
     applyFill();
     glBegin(GL_TRIANGLES);
     for (const auto& tr : t) for (int i : tr) {
-        glColor4f(k[i][0], k[i][1], k[i][2], k[i][3]);
+        glColor4f(pts[i].r, pts[i].g, pts[i].b, pts[i].a);
         glVertex3f(pts[i].x, pts[i].y, pts[i].z);
     }
     glEnd();
@@ -2544,16 +2702,30 @@ static bool glBlendedFill(F applyFill, int kind, const ::std::vector<::std::arra
 }
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
 // cppmode-blend: a shape whose vertices don't all have the current fill. false: nothing special about it.
+static bool lpShapeCrosses(int kind) {
+    if ((kind != -1 && kind != CLOSE) || g_lpRings) return false;
+    ::std::vector<ShapePt> pts;
+    for (const auto& q : g_lpShape) pts.push_back({q.x, q.y, q.z, 0});
+    return shapeCrosses(pts);
+}
 static bool lpShapeEndMixed(uint64_t gid, int kind, bool is3D, bool close) {
     PApplet* p = PApplet::g_papplet;
     if (!p || !p->doFill || p->activeShader || g_lpShape.empty() || kind == POINTS || kind == LINES) return false;
     const float r = p->fillR, g = p->fillG, b = p->fillB, a = p->fillA;
     if (!cppBlendsVertexColors()) {
+        if ((kind == -1 || kind == CLOSE) && !is3D && lpShapeCrosses(kind)) {  // one color, but crossing itself
+            for (auto& q : g_lpShape) { q.r = r; q.g = g; q.b = b; q.a = a; }
+            if (!lpShapeDrawBlended(gid, kind, false, r, g, b, a)) return false;
+            if (p->doStroke) { processing_no_fill(gid); lpShapeOpen(gid); processing_end_shape(gid, close); lpFillNow(gid, r, g, b, a); }
+            return true;
+        }
         if (kind == -1 || kind == CLOSE || is3D || !lpMixedFills()) return false;
         lpShapeDrawPieces(gid, r, g, b, a);
         return true;
     }
-    if (!lpMixedFills()) {  // one color, but maybe not the current one: fill() after the last vertex
+    const bool oneColor = !lpMixedFills();
+    const bool special = oneColor && ((lpLitOn() && g_lpShape[0].a < 1.0f) || lpShapeCrosses(kind));
+    if (oneColor && !special) {  // one color, but maybe not the current one: fill() after the last vertex
         const auto q = g_lpShape[0];
         if (is3D || (q.r == r && q.g == g && q.b == b && q.a == a)) return false;
         lpFillNow(gid, q.r, q.g, q.b, q.a);
@@ -2605,7 +2777,7 @@ void PApplet::endShape(int mode){
             default:            gm=GL_POLYGON;       break;
         }
 
-        if(doFill && shapeKind != POINTS && shapeKind != LINES && !glBlendedFill([this]{ applyFill(); }, shapeKind, shapeVerts3D, shapeCols)){
+        if(doFill && shapeKind != POINTS && shapeKind != LINES && !glBlendedFill([this]{ applyFill(); }, {fillR, fillG, fillB, fillA}, shapeKind, shapeVerts3D, shapeCols)){
             glEnable(GL_POLYGON_OFFSET_FILL);
             glPolygonOffset(1.0f, 1.0f);
             applyFill();
@@ -2720,7 +2892,7 @@ void PApplet::endShape(int mode){
     // Use stencil buffer to fill arbitrary (including concave) polygons correctly.
     // This matches Java Processing's polygon fill behavior.
     if(shapeKind==-1 || shapeKind==CLOSE){
-        if(doFill && shapeVerts.size()>=3 && !glBlendedFill([this]{ applyFill(); }, -1, shapeVerts3D, shapeCols)){
+        if(doFill && shapeVerts.size()>=3 && !glBlendedFill([this]{ applyFill(); }, {fillR, fillG, fillB, fillA}, -1, shapeVerts3D, shapeCols)){
             glDisable(GL_CULL_FACE);
 
             // Step 1: Write polygon to stencil buffer using odd-even fill rule
@@ -3424,54 +3596,92 @@ static uint64_t lpLitMatFor(float r, float g, float b, float a, int from = LP_FI
     return m;
 }
 static uint64_t lpLitBlendMat() { return lpLitMatFor(1, 1, 1, 1, LP_FILL_BLEND); }
-// cppmode-littex: a textured shape under lights() uses the lighting shader with its texture
-// multiplied into the base color (in screen colors, like the rest of the shader), like Java.
-static uint64_t g_lpLitTexShader = 0;
-static ::std::map<::std::pair<uint64_t, ::std::array<float, 15>>, uint64_t> g_lpLitTexMats;
-static uint64_t lpLitTexMatFor(uint64_t img, float r, float g, float b, float a) {
-    if (!img || g_lpLitFailed) return 0;
-    ::std::array<float, 15> k{r, g, b, a,
-        g_lpMatSpec[0], g_lpMatSpec[1], g_lpMatSpec[2], g_lpMatShin,
-        g_lpMatEmis[0], g_lpMatEmis[1], g_lpMatEmis[2],
-        g_lpMatAmb[0], g_lpMatAmb[1], g_lpMatAmb[2], g_lpMatAmbSet ? 1.0f : 0.0f};
-    auto key = ::std::make_pair(img, k);
-    auto it = g_lpLitTexMats.find(key);
-    if (it != g_lpLitTexMats.end()) return it->second;
-    if (!g_lpLitTexShader) {
-        ::std::string src = LP_PLIGHTS_SHADER;
-        auto swap = [&](const char* a2, const char* b2) { auto at = src.find(a2); if (at != ::std::string::npos) src.replace(at, ::std::strlen(a2), b2); };
-        swap("@group(3) @binding(0) var<uniform> plights: PLights;\n",
-             "@group(3) @binding(0) var<uniform> plights: PLights;\n"
-             "@group(3) @binding(1) var tex: texture_2d<f32>;\n"
-             "@group(3) @binding(2) var tex_samp: sampler;\n");
-        swap("    let fill = base.rgb;\n",
-             "    let texel = textureSample(tex, tex_samp, mesh.uv);\n"
-             "    let fill = plights.fill.rgb * to_srgb(texel.rgb);\n");
-        swap("to_linear(rgb), base.a);", "to_linear(rgb), plights.fill.a * texel.a);");
-        g_lpLitTexShader = processing_shader_create(src.c_str());
-        if (!g_lpLitTexShader) { const char* e = processing_check_error();
-            fprintf(stderr, "[CppMode] lit textures: shader failed to compile: %s\n", e ? e : "(no message)");
-            g_lpLitFailed = true; return 0; }
+// the shader's light(), at one vertex: q's fill becomes its lit color
+static void lpLitColor(LpShapeVert& q, const float* ambient) {
+    PApplet* pa = PApplet::g_papplet;
+    if (!pa || !pa->_backend) return;
+    auto* be = static_cast<LibProcessingBackend*>(pa->_backend);
+    typedef ::std::array<float, 3> V3;
+    auto dot = [](const V3& a, const V3& b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; };
+    auto cross = [](const V3& a, const V3& b) { return V3{a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]}; };
+    auto unit = [&](V3 a) { float l = ::std::sqrt(dot(a, a)); if (l > 0) for (float& x : a) x /= l; return a; };
+    V3 P, X, Y, Z;
+    be->model_point(q.x, q.y, q.z, 1, P.data());
+    be->model_point(1, 0, 0, 0, X.data()); be->model_point(0, 1, 0, 0, Y.data()); be->model_point(0, 0, 1, 0, Z.data());
+    const V3 yz = cross(Y, Z), zx = cross(Z, X), xy = cross(X, Y);  // normals keep square to the surface under scale()
+    V3 N = unit({q.nx*yz[0] + q.ny*zx[0] + q.nz*xy[0], q.nx*yz[1] + q.ny*zx[1] + q.nz*xy[1], q.nx*yz[2] + q.ny*zx[2] + q.nz*xy[2]});
+    const V3 V = unit({g_lpEye[0] - P[0], g_lpEye[1] - P[1], g_lpEye[2] - P[2]});
+    if (dot(N, V) < 0) for (float& x : N) x = -x;
+    V3 amb{0, 0, 0}, dif{0, 0, 0}, spe{0, 0, 0};
+    const float shin = ::std::max(g_lpMatShin, 1.0f);
+    for (int i = 0; i < g_lpLightCount; i++) {
+        const LpLightSlot& l = g_lpSlots[i];
+        const int kind = (int)(l.pos[3] + 0.5f);
+        V3 to{l.pos[0] - P[0], l.pos[1] - P[1], l.pos[2] - P[2]};
+        const float dist = ::std::sqrt(dot(to, to)), fall = 1 / (l.fall[0] + l.fall[1] * dist + l.fall[2] * dist * dist);
+        if (kind == 0) { for (int k = 0; k < 3; k++) amb[k] += l.color[k] * fall; continue; }
+        const V3 D = unit({l.dir[0], l.dir[1], l.dir[2]});
+        V3 L{-D[0], -D[1], -D[2]};
+        float w = 1;
+        if (kind >= 2) { L = unit(to); w = fall; }
+        if (kind == 3) { const float c = -dot(L, D); w *= c <= l.dir[3] ? 0.0f : ::std::pow(::std::max(c, 0.0f), l.color[3]); }
+        const float d = ::std::max(dot(L, N), 0.0f), h = ::std::max(dot(N, unit({L[0] + V[0], L[1] + V[1], L[2] + V[2]})), 0.0f);
+        for (int k = 0; k < 3; k++) { dif[k] += l.color[k] * w * d; if (l.spec[k] > 0) spe[k] += l.spec[k] * w * ::std::pow(h, shin); }
     }
-    uint64_t m = processing_material_create_custom(g_lpLitTexShader);
-    if (!m) return 0;
-    processing_material_set_double_sided(m, true);
-    processing_material_set_float4(m, "fill", r, g, b, a);
-    processing_material_set_float4(m, "eye", g_lpEye[0], g_lpEye[1], g_lpEye[2], 1);
-    processing_material_set_float4(m, "mat_spec", g_lpMatSpec[0], g_lpMatSpec[1], g_lpMatSpec[2], g_lpMatShin);
-    processing_material_set_float4(m, "mat_emissive", g_lpMatEmis[0], g_lpMatEmis[1], g_lpMatEmis[2], 0);
-    processing_material_set_float4(m, "mat_ambient", g_lpMatAmb[0], g_lpMatAmb[1], g_lpMatAmb[2], g_lpMatAmbSet ? 1.0f : 0.0f);
-    processing_material_set_texture(m, "tex", img);
-    processing_material_set_texture(m, "tex_samp", img);
-    for (int i = 0; i < g_lpLightCount; i++) lpUploadSlot(m, i);
-    lpUploadCount(m);
-    // also listed with the plain lit materials (under a key no fill can have), so every
-    // light, eye and count upload reaches it too
-    ::std::array<float, 15> listed{};
-    listed[0] = -1.0f - (float)g_lpLitTexMats.size();
-    g_lpLitMats[listed] = m;
-    g_lpLitTexMats[key] = m;
-    return m;
+    float* c[3] = {&q.r, &q.g, &q.b};
+    for (int k = 0; k < 3; k++)
+        *c[k] = ::std::max(0.0f, ::std::min(1.0f, amb[k] * (g_lpMatAmbSet ? g_lpMatAmb[k] : ambient ? ambient[k] : *c[k]) + dif[k] * *c[k] + spe[k] * g_lpMatSpec[k] + g_lpMatEmis[k]));
+}
+// cppmode-litsee: under lights(), what is see-through goes through lpDrawTris; the lighting shader is opaque
+static bool lpSeeThrough() { PApplet* p = PApplet::g_papplet; return p && p->_backend && p->doFill && p->fillA < 1.0f && !p->activeShader; }
+static bool lpLitSeeThrough() { return lpLitOn() && lpSeeThrough(); }
+static void lpSeeThroughSolid(::std::vector<LpShapeVert>& tri) {
+    PApplet* p = PApplet::g_papplet;
+    for (auto& q : tri) { q.r = p->fillR; q.g = p->fillG; q.b = p->fillB; q.a = p->fillA; q.hasN = true; }
+    lpDrawTris(p->_backend->graphics_id(), tri, lpSeeThroughMat(), false);
+    lpLitForgetSent();
+    lpLitFillChanged(p->fillR, p->fillG, p->fillB, p->fillA);
+}
+static void lpSeeThroughBox(float w, float h, float d) {
+    // faces in Java's order, which decides what shows through: back, front, right, left, top, bottom
+    static const float f[6][3][3] = {{{0,0,-1},{0,1,0},{1,0,0}}, {{0,0,1},{0,-1,0},{1,0,0}}, {{1,0,0},{0,1,0},{0,0,1}},
+                                     {{-1,0,0},{0,-1,0},{0,0,1}}, {{0,-1,0},{0,0,1},{-1,0,0}}, {{0,1,0},{0,0,1},{1,0,0}}};
+    ::std::vector<LpShapeVert> tri;
+    for (const auto& k : f) for (int i : {0, 1, 2, 2, 3, 0}) {
+        const float a = i == 1 || i == 2 ? 1.0f : -1.0f, b = i >= 2 ? 1.0f : -1.0f;
+        LpShapeVert q{(k[0][0] + a * k[1][0] + b * k[2][0]) * w / 2, (k[0][1] + a * k[1][1] + b * k[2][1]) * h / 2, (k[0][2] + a * k[1][2] + b * k[2][2]) * d / 2, 0, 0, 0, 0};
+        q.nx = k[0][0]; q.ny = k[0][1]; q.nz = k[0][2];
+        tri.push_back(q);
+    }
+    lpSeeThroughSolid(tri);
+}
+static void lpSeeThroughSphere(float r, int u, int v) {
+    if (!(r > 0)) return;
+    PApplet* p = PApplet::g_papplet;
+    const bool lit = lpLitOn();
+    ::std::vector<float> buf;
+    for (int i = 0; i <= v; i++) for (int j = 0; j < u; j++) {
+        const float a = PI * i / v, b = TWO_PI * j / u, x = ::std::sin(a) * ::std::cos(b), y = ::std::cos(a), z = ::std::sin(a) * ::std::sin(b);
+        LpShapeVert q{r * x, r * y, r * z, p->fillR, p->fillG, p->fillB, p->fillA};
+        q.nx = x; q.ny = y; q.nz = z;
+        if (lit) lpLitColor(q, nullptr);
+        buf.insert(buf.end(), {x, y, z, lpSrgbToLinear(q.r), lpSrgbToLinear(q.g), lpSrgbToLinear(q.b), q.a, q.x, q.y, q.z});
+    }
+    // from the bottom up, as in Java
+    static ::std::map<::std::pair<int, int>, ::std::vector<uint32_t>> rings;
+    auto& idx = rings[{u, v}];
+    if (idx.empty()) for (int i = 1; i <= v; i++) for (int j = 0; j < u; j++) {
+        const uint32_t a = i * u + j, b = i * u + (j + 1) % u, c = a - u, d = b - u;
+        if (i > 1) idx.insert(idx.end(), {a, c, d});
+        if (i < v) idx.insert(idx.end(), {a, d, b});
+    }
+    const uint64_t gid = p->_backend->graphics_id(), mat = lpSeeThroughMat(), geo = mat ? lpGeoCached(buf, false, &idx) : 0;
+    if (!geo) return;
+    processing_material(gid, mat);
+    processing_model(gid, geo);
+    processing_reset_material(gid);
+    lpLitForgetSent();
+    lpLitFillChanged(p->fillR, p->fillG, p->fillB, p->fillA);
 }
 // kind: 0 ambient, 1 directional, 2 point, 3 spot. Positions and directions are
 // in sketch coordinates; with P3D's camera, world and sketch axes agree.
@@ -3552,10 +3762,13 @@ static void lpLightsReset(uint64_t gid) {
 }
 #else
 static void lpLightsReset(uint64_t) {}
-static uint64_t lpLitTexMatFor(uint64_t, float, float, float, float) { return 0; }
 static bool lpLitOn() { return false; }
 static void lpLitForgetSent() {}
 static void lpLitSolid(bool) {}
+static bool lpSeeThrough() { return false; }
+static bool lpLitSeeThrough() { return false; }
+static void lpSeeThroughBox(float, float, float) {}
+static void lpSeeThroughSphere(float, int, int) {}
 static void lpSetEye(float, float, float) {}
 static void lpLitFillChanged(float, float, float, float) {}
 #endif
