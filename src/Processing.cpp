@@ -183,9 +183,9 @@ static void colorMaterial(GLenum, GLenum mode) { matMode = mode; track(); }
 static void enable(GLenum cap)  { if (cap == GL_COLOR_MATERIAL) { matOn = true; track(); } else ::glEnable(cap); }
 static void disable(GLenum cap) { if (cap == GL_COLOR_MATERIAL) matOn = false; else ::glDisable(cap); }
 static GLboolean isEnabled(GLenum cap) { return cap == GL_COLOR_MATERIAL ? (GLboolean)matOn : ::glIsEnabled(cap); }
-// Falloff travels in the lights' unused fourth numbers. There are no spot cones: a spot light
-// shines like a point light.
-static GLfloat rgb[8][3][4], fall[8][3];
+// Falloff travels in the lights' unused fourth numbers. Spot lights get a uniform of their own:
+// direction and cosine of the cone's angle, then the concentration. -2 is a light without a cone.
+static GLfloat rgb[8][3][4], fall[8][3], spot[8][2][4];
 static void sendLight(int i, int k) {
     static const GLenum what[3] = {GL_AMBIENT, GL_DIFFUSE, GL_SPECULAR};
     rgb[i][k][3] = fall[i][k];
@@ -194,38 +194,63 @@ static void sendLight(int i, int k) {
 static void lightfv(GLenum lt, GLenum what, const GLfloat* v) {
     int i = lt - GL_LIGHT0, k = what == GL_AMBIENT ? 0 : what == GL_DIFFUSE ? 1 : 2;
     if (what == GL_POSITION) ::glLightfv(lt, what, v);
+    if (what == GL_SPOT_DIRECTION) {
+        GLfloat m[16], d[3];
+        ::glGetFloatv(GL_MODELVIEW_MATRIX, m);
+        for (int c = 0; c < 3; c++) d[c] = m[c] * v[0] + m[4 + c] * v[1] + m[8 + c] * v[2];
+        GLfloat len = ::std::sqrt(d[0]*d[0] + d[1]*d[1] + d[2]*d[2]);
+        for (int c = 0; c < 3; c++) spot[i][0][c] = len > 0 ? d[c] / len : 0;
+    }
     if (what == GL_SPOT_DIRECTION || what == GL_POSITION) return;
     for (int c = 0; c < 3; c++) rgb[i][k][c] = v[c];
     sendLight(i, k);
 }
 static void lightf(GLenum lt, GLenum what, GLfloat v) {
     int k = what == GL_CONSTANT_ATTENUATION ? 0 : what == GL_LINEAR_ATTENUATION ? 1 : what == GL_QUADRATIC_ATTENUATION ? 2 : -1;
+    if (what == GL_SPOT_CUTOFF)   spot[lt - GL_LIGHT0][0][3] = v > 90 ? -2.0f : ::std::cos(v * 3.14159265f / 180);
+    if (what == GL_SPOT_EXPONENT) spot[lt - GL_LIGHT0][1][0] = v;
     if (k < 0) return;
     fall[lt - GL_LIGHT0][k] = v;
     sendLight(lt - GL_LIGHT0, k);
 }
 // Emscripten writes the lighting shader itself. This corrects it on the way to the browser:
-// lights with a place shine from there instead of from one direction, falloff works, and a
-// lit shape can have a different fill at each vertex. Text it doesn't find stays as it is.
+// lights with a place shine from there instead of from one direction, falloff and spot
+// lights work, and a lit shape can have a different fill at each vertex. Text it doesn't find stays as it is.
 // (No backslashes in the patterns: EM_ASM drops them.)
 static void shaders() {
     EM_ASM({
+        // the emulation sets this uniform before each lit shape, so the spot lights go with it
+        var find = GLctx.getUniformLocation;
+        var set = GLctx.uniform4fv;
+        GLctx.getUniformLocation = function(program, name) {
+            var at = find.call(GLctx, program, name);
+            if (at && name == 'u_lightModelAmbient') at.spots = find.call(GLctx, program, 'u_spot');
+            return at;
+        };
+        GLctx.uniform4fv = function(at) {
+            if (at && at.spots) set.call(GLctx, at.spots, HEAPF32.slice($0 >> 2, ($0 >> 2) + 64));
+            return set.apply(GLctx, arguments);
+        };
         var send = GLctx.shaderSource;
         GLctx.shaderSource = function(shader, text) {
             if (text.indexOf('u_materialDiffuse') > 0 && text.indexOf('v_color = a_color;') > 0) {
                 var main = text.indexOf('void main()');
                 var body = text.slice(main);
-                body = body.replace(/normalize[(]u_lightPosition([0-7])[)][.]xyz;/g,
-                    'u_lightPosition$1.xyz - ecPosition.xyz * u_lightPosition$1.w; float far$1 = length(lightDirection); lightDirection /= far$1;' +
-                    ' float fall$1 = u_lightPosition$1.w == 0.0 ? 1.0 : 1.0 / max(u_lightAmbient$1.w + far$1 * (u_lightDiffuse$1.w + far$1 * u_lightSpecular$1.w), 0.0001);');
+                body = body.replace(/normalize[(]u_lightPosition([0-7])[)][.]xyz;/g, function(all, i) {
+                    return ('u_lightPosition#.xyz - ecPosition.xyz * u_lightPosition#.w; float far# = length(lightDirection); lightDirection /= far#;' +
+                        ' float fall# = u_lightPosition#.w == 0.0 ? 1.0 : 1.0 / max(u_lightAmbient#.w + far# * (u_lightDiffuse#.w + far# * u_lightSpecular#.w), 0.0001);' +
+                        ' if (u_spot[DIR].w > -1.5) { float aim = dot(-lightDirection, u_spot[DIR].xyz);' +
+                        ' fall# *= aim > u_spot[DIR].w ? pow(max(aim, 0.0001), u_spot[CONC].x) : 0.0; }')
+                        .split('#').join(i).split('DIR').join(2 * i).split('CONC').join(2 * i + 1);
+                });
                 body = body.replace(/(vec3 (?:ambient|diffuse|specular) = [^;]*u_light(?:Ambient|Diffuse|Specular)([0-7])[.]xyz)/g, '$1 * fall$2');
                 body = body.split('u_materialDiffuse').join('a_color');
                 body = body.split('u_materialAmbient.xyz').join('(u_materialAmbient.w < 0.0 ? a_color : u_materialAmbient).xyz');
-                text = text.slice(0, main) + body;
+                text = text.slice(0, main) + 'uniform vec4 u_spot[16];' + String.fromCharCode(10) + body;
             }
             return send.call(GLctx, shader, text);
         };
-    });
+    }, spot);
 }
 static void getMaterial(GLenum what, GLfloat* v) {
     if (what == GL_SHININESS) { v[0] = shin; return; }
@@ -720,6 +745,25 @@ static void glApplyBlend(int mode) {
 static bool g_ambientSet = false;
 static void glFillIsMaterial() {
     glColorMaterial(GL_FRONT_AND_BACK, g_ambientSet ? GL_DIFFUSE : GL_AMBIENT_AND_DIFFUSE);
+}
+// lightFalloff() and the cone go with each light; like Java, falloff is for the lights made after it
+static GLfloat g_falloff[3] = {1, 0, 0};
+static void glLightReach(GLenum lt, GLfloat c, GLfloat l, GLfloat q, GLfloat cutoff = 180, GLfloat conc = 0) {
+    glLightf(lt, GL_CONSTANT_ATTENUATION,  c);
+    glLightf(lt, GL_LINEAR_ATTENUATION,    l);
+    glLightf(lt, GL_QUADRATIC_ATTENUATION, q);
+    glLightf(lt, GL_SPOT_CUTOFF,   cutoff);
+    glLightf(lt, GL_SPOT_EXPONENT, conc);
+}
+static void glLightsOff() {
+    const GLfloat black[] = {0, 0, 0, 1};
+    for (int i = 0; i < 8; i++) {
+        glDisable(GL_LIGHT0 + i);
+        glLightfv(GL_LIGHT0 + i, GL_DIFFUSE,  black);
+        glLightfv(GL_LIGHT0 + i, GL_AMBIENT,  black);
+        glLightfv(GL_LIGHT0 + i, GL_SPECULAR, black);
+        glLightReach(GL_LIGHT0 + i, 1, 0, 0);
+    }
 }
 void PApplet::applyFill() {
     glColor4f(fillR, fillG, fillB, fillA);
@@ -1745,7 +1789,7 @@ uniform float uLightCutCos[8];
 void main(){
     vec3 N = normalize(vN);
     vec3 V = normalize(-vP);
-    vec3 col = gl_Color.rgb * gl_LightModel.ambient.rgb;
+    vec3 col = gl_FrontMaterial.ambient.rgb * gl_LightModel.ambient.rgb;
     for(int i=0;i<8;i++){
         if(i>=uNumLights) break;
         vec4 lp = gl_LightSource[i].position;
@@ -1759,7 +1803,12 @@ void main(){
             else spotAtten = pow(max(sc,0.0), uLightConc[i]);
         }
         if(spotAtten < 0.0001) continue;
-        col += gl_Color.rgb * gl_LightSource[i].ambient.rgb;
+        if(!isDir){  // lightFalloff()
+            float dist = length(lp.xyz - vP);
+            spotAtten /= max(gl_LightSource[i].constantAttenuation
+                + dist * (gl_LightSource[i].linearAttenuation + dist * gl_LightSource[i].quadraticAttenuation), 0.0001);
+        }
+        col += gl_FrontMaterial.ambient.rgb * gl_LightSource[i].ambient.rgb * spotAtten;
         float d = max(dot(N, L), 0.0);
         col += gl_Color.rgb * gl_LightSource[i].diffuse.rgb * d * spotAtten;
         vec3 H = normalize(L + V);
@@ -3926,6 +3975,10 @@ void PApplet::lights() {
     GLfloat pos[]  = { 0.0f, 0.0f, 1.0f, 0.0f }; // w=0 = directional
 
     glEnable(GL_LIGHT0);
+    glLightReach(GL_LIGHT0, 1, 0, 0);
+    lightConcentration[0] = 0; lightCutoffCos[0] = -1;
+    g_falloff[0] = 1; g_falloff[1] = g_falloff[2] = 0;
+    pendingSpecR = pendingSpecG = pendingSpecB = 0;
     glLightfv(GL_LIGHT0, GL_AMBIENT,  amb);
     glLightfv(GL_LIGHT0, GL_DIFFUSE,  dif);
     glLightfv(GL_LIGHT0, GL_SPECULAR, zero);
@@ -3966,6 +4019,8 @@ void PApplet::noLights() {
         lpLightsReset(_backend->graphics_id(), true); return;  // also restores unlit fill
     }
 #endif
+    glLightsOff();  // lightFalloff() and lightSpecular() stay, as in Java
+    for (int i = 0; i < 8; i++) { lightConcentration[i] = 0; lightCutoffCos[i] = -1; }
     glDisable(GL_LIGHTING);
     glDisable(GL_COLOR_MATERIAL);
     lightsEnabled = false;
@@ -3990,7 +4045,9 @@ void PApplet::ambientLight(float r, float g, float b, float x, float y, float z)
     glEnable(GL_LIGHTING);
     glEnable(GL_COLOR_MATERIAL);
     glFillIsMaterial();
+    lightsEnabled = true;
     glEnable(lt);
+    glLightReach(lt, g_falloff[0], g_falloff[1], g_falloff[2]);
     glLightfv(lt, GL_AMBIENT,  col);
     glLightfv(lt, GL_DIFFUSE,  zero);
     glLightfv(lt, GL_SPECULAR, zero);
@@ -4025,6 +4082,7 @@ void PApplet::directionalLight(float r, float g, float b, float nx, float ny, fl
     lightsEnabled = true;
     GLfloat spec[] = { pendingSpecR, pendingSpecG, pendingSpecB, 1.0f };
     glEnable(lt);
+    glLightReach(lt, 1, 0, 0);
     glLightfv(lt, GL_AMBIENT,  zero);
     glLightfv(lt, GL_DIFFUSE,  col);
     glLightfv(lt, GL_SPECULAR, spec);
@@ -4053,16 +4111,17 @@ void PApplet::pointLight(float r, float g, float b, float x, float y, float z) {
     GLfloat pos[]  = { x, y, z, 1.0f };            // w=1 = positional
     GLfloat zero[] = { 0.0f, 0.0f, 0.0f, 1.0f };
 
+    GLfloat spec[] = { pendingSpecR, pendingSpecG, pendingSpecB, 1.0f };
+
     glEnable(GL_LIGHTING);
     glEnable(GL_COLOR_MATERIAL);
     glFillIsMaterial();
+    lightsEnabled = true;
     glEnable(lt);
+    glLightReach(lt, g_falloff[0], g_falloff[1], g_falloff[2]);
     glLightfv(lt, GL_AMBIENT,  zero);
     glLightfv(lt, GL_DIFFUSE,  col);
-    glLightfv(lt, GL_SPECULAR, zero);
-    glLightf(lt, GL_CONSTANT_ATTENUATION,  1.0f);
-    glLightf(lt, GL_LINEAR_ATTENUATION,    0.0f);
-    glLightf(lt, GL_QUADRATIC_ATTENUATION, 0.0f);
+    glLightfv(lt, GL_SPECULAR, spec);
     // Position transformed by current modelview (world space)
     glLightfv(lt, GL_POSITION, pos);
 }
@@ -4079,14 +4138,13 @@ void PApplet::spotLight(float r, float g, float b,
         lpEnsureLit(_backend->graphics_id()); lpAddLight(3, r/colorMaxH, g/colorMaxS, b/colorMaxB, x, y, z, nx, ny, nz, ::std::cos(angle), conc); return;
     }
 #endif
-    // Java Processing sets spotlight pos/dir through the CURRENT modelview
-    // (which includes LookAt * Scale(1,-1,1)) -- same as world space draw.
-    // We flip Y to compensate for our glScalef(1,-1,1) baked into modelview.
     if (lightIndex >= 8) return;
     GLenum lt = GL_LIGHT0 + lightIndex++;
 
     GLfloat col[]  = { lc(r), lc(g), lc(b), 1.0f };
     GLfloat zero[] = { 0.0f, 0.0f, 0.0f, 1.0f };
+
+    GLfloat spec[] = { pendingSpecR, pendingSpecG, pendingSpecB, 1.0f };
 
     glEnable(GL_LIGHTING);
     glDisable(GL_COLOR_MATERIAL);
@@ -4097,60 +4155,46 @@ void PApplet::spotLight(float r, float g, float b,
     glEnable(lt);
     glLightfv(lt, GL_AMBIENT,  zero);
     glLightfv(lt, GL_DIFFUSE,  col);
-    glLightfv(lt, GL_SPECULAR, zero);
+    glLightfv(lt, GL_SPECULAR, spec);
 
     // Store concentration and cutoff cosine for the shader
     // (GL_SPOT_EXPONENT caps at 128, but Java uses values like 600)
     int li = lightIndex - 1;
     lightConcentration[li] = conc;
-    lightCutoffCos[li]     = ::std::cos(angle); // precompute cos(cutoff)
+    lightCutoffCos[li]     = conc > 0 ? ::std::max(::std::cos(angle), 0.0f) : -1; // no concentration, no cone, as in Java
 
     // Still set GL_SPOT_CUTOFF so fixed-function fallback works
-    float cutDeg = ::std::min(angle * 180.0f / PI, 90.0f);
-    glLightf(lt, GL_SPOT_CUTOFF,   cutDeg);
-    glLightf(lt, GL_SPOT_EXPONENT, ::std::min(conc, 128.0f)); // capped for GL
-    glLightf(lt, GL_CONSTANT_ATTENUATION,  1.0f);
-    glLightf(lt, GL_LINEAR_ATTENUATION,    0.0f);
-    glLightf(lt, GL_QUADRATIC_ATTENUATION, 0.0f);
+    float cutDeg = conc > 0 ? ::std::min(angle * 180.0f / PI, 90.0f) : 180.0f;
+#ifndef __EMSCRIPTEN__
+    conc = ::std::min(conc, 128.0f);  // as high as OpenGL goes
+#endif
+    glLightReach(lt, g_falloff[0], g_falloff[1], g_falloff[2], cutDeg, conc);
 
-    // Position: NO Y-flip (modelview Scale already handles it correctly)
-    // Direction: Y-flip ny to compensate for Scale(1,-1,1) in modelview
+    // Both go through the current modelview, like the shapes. The Y flip is in the projection.
     GLfloat posW[] = { x,   y,  z,  1.0f };
-    GLfloat dirW[] = { nx, -ny, nz };
+    GLfloat dirW[] = { nx, ny, nz };
     glLightfv(lt, GL_POSITION,       posW);
     glLightfv(lt, GL_SPOT_DIRECTION, dirW);
 }
 
-// Override attenuation on all active lights (call after the light functions)
+// Falloff for the lights made after this, as in Java
 void PApplet::lightFalloff(float c, float l, float q) {
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
     if (_backend) {
         g_lpFalloff[0] = c; g_lpFalloff[1] = l; g_lpFalloff[2] = q; return;
     }
 #endif
-    for (int i = 0; i < lightIndex; i++) {
-        GLenum lt = GL_LIGHT0 + i;
-        glLightf(lt, GL_CONSTANT_ATTENUATION,  c);
-        glLightf(lt, GL_LINEAR_ATTENUATION,    l);
-        glLightf(lt, GL_QUADRATIC_ATTENUATION, q);
-    }
+    g_falloff[0] = c; g_falloff[1] = l; g_falloff[2] = q;
 }
 
-// Set specular colour on all active lights
+// Specular colour for the lights made after this, as in Java
 void PApplet::lightSpecular(float r, float g, float b) {
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
     if (_backend) {
         g_lpLightSpec[0] = r/colorMaxH; g_lpLightSpec[1] = g/colorMaxS; g_lpLightSpec[2] = b/colorMaxB; return;
     }
 #endif
-    // Store as pending so subsequent light calls pick it up
     pendingSpecR = lc(r); pendingSpecG = lc(g); pendingSpecB = lc(b);
-    // Also apply to any already-created lights
-    for (int i = 0; i < lightIndex; i++) {
-        GLenum  lt  = GL_LIGHT0 + i;
-        GLfloat col[] = { pendingSpecR, pendingSpecG, pendingSpecB, 1.0f };
-        glLightfv(lt, GL_SPECULAR, col);
-    }
 }
 
 void PApplet::normal(float nx, float ny, float nz) {
@@ -6473,17 +6517,8 @@ void PApplet::run(){
             // Reset all light slots each frame so lights from the previous
             // frame don't accumulate. The sketch re-establishes its lights
             // in each this->draw() call.
-            for (int _li = 0; _li < 8; _li++) {
-                glDisable(GL_LIGHT0 + _li);
-                // Reset each slot to black so disabled lights contribute nothing
-                GLfloat black[] = { 0.f, 0.f, 0.f, 1.f };
-                glLightfv(GL_LIGHT0+_li, GL_DIFFUSE,  black);
-                glLightfv(GL_LIGHT0+_li, GL_AMBIENT,  black);
-                glLightfv(GL_LIGHT0+_li, GL_SPECULAR, black);
-                glLightf(GL_LIGHT0+_li, GL_CONSTANT_ATTENUATION,  1.f);
-                glLightf(GL_LIGHT0+_li, GL_LINEAR_ATTENUATION,    0.f);
-                glLightf(GL_LIGHT0+_li, GL_QUADRATIC_ATTENUATION, 0.f);
-            }
+            glLightsOff();
+            g_falloff[0] = 1; g_falloff[1] = g_falloff[2] = 0;
             glDisable(GL_LIGHTING);
             glDisable(GL_COLOR_MATERIAL);
             // No global ambient by default (Java Processing uses 0 unless ambientLight() called)
@@ -6616,7 +6651,8 @@ void PApplet::run(){
                 glDisable(GL_LIGHTING);
             }
             // reset lights each frame
-            for(int _li=0;_li<8;_li++) glDisable(GL_LIGHT0+_li);
+            glLightsOff();
+            g_falloff[0] = 1; g_falloff[1] = g_falloff[2] = 0;
             glDisable(GL_LIGHTING);
             glDisable(GL_COLOR_MATERIAL);
             p->lightsEnabled=false; p->lightIndex=0;
@@ -6624,10 +6660,6 @@ void PApplet::run(){
             // lights and materials start over each frame, as on the desktop
             {
                 const GLfloat black[]={0,0,0,1}, gray[]={0.8f,0.8f,0.8f,1};
-                for(int _li=0;_li<8;_li++) {
-                    for(GLenum k:{GL_DIFFUSE,GL_AMBIENT,GL_SPECULAR}) glLightfv(GL_LIGHT0+_li,k,black);
-                    glLightf(GL_LIGHT0+_li,GL_CONSTANT_ATTENUATION,1); glLightf(GL_LIGHT0+_li,GL_LINEAR_ATTENUATION,0); glLightf(GL_LIGHT0+_li,GL_QUADRATIC_ATTENUATION,0);
-                }
                 glLightModelfv(GL_LIGHT_MODEL_AMBIENT,black);
                 g_ambientSet=false;
                 glMaterialfv(GL_FRONT_AND_BACK,GL_AMBIENT,black);
