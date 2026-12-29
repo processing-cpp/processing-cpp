@@ -23,7 +23,7 @@ public class TsParser {
   public static List<Problem> check(String source, int tabIndex) {
     List<Problem> out = new ArrayList<>();
     if (!Ts.isAvailable()) return out;
-    long tree = Ts.parse(source);
+    long tree = Ts.parseChars(source);
     if (tree == 0) return out;
     try {
       long[] root = Ts.rootNode(tree);

@@ -25,7 +25,7 @@ public class CppEditor extends Editor {
   public CppEditor(Base base, String path,
                    EditorState state, CppMode mode) throws EditorException {
     super(base, path, state, mode);
-    linter  = new CppLinter(mode, problems -> {
+    linter  = new CppLinter(mode, this::getSelectedCppStd, problems -> {
       setProblemList(problems);
       // Clear the error overlay when the problem list becomes empty
       if (problems.isEmpty()) {
@@ -110,6 +110,8 @@ public class CppEditor extends Editor {
   private static final String[] CPP_STDS = {"c++14", "c++17", "c++20", "c++23", "c++2c"};
   private static final String PREF_KEY = "cppmode.std";
   private JComboBox<String> stdCombo;
+  private int maxStdIdx = 0;            // newest standard this g++ supports
+  private boolean settingStd = false;   // picked by the mode, not by the user
 
   @Override
   public EditorFooter createFooter() {
@@ -127,28 +129,9 @@ public class CppEditor extends Editor {
     if (tabBar == null) return;
 
     Preferences prefs = Preferences.userNodeForPackage(CppEditor.class);
-    String gpp = "g++";
-    // Run bestCppStd off the EDT to avoid blocking the UI
     String bestStd = prefs.get(PREF_KEY + ".cached_best", "c++17");
-    new Thread(() -> {
-      String detected = processing.mode.cpp.CppBuild.bestCppStd(gpp);
-      prefs.put(PREF_KEY + ".cached_best", detected);
-      javax.swing.SwingUtilities.invokeLater(() -> {
-        if (stdCombo == null) return;
-        // Update combo with detected standard
-        int detectedIdx = 0;
-        for (int i = 0; i < CPP_STDS.length; i++)
-          if (CPP_STDS[i].equals(detected)) { detectedIdx = i; break; }
-        // Re-enable/disable items based on detected support
-        stdCombo.repaint();
-      });
-    }, "CppStdProbe").start();
     String savedStd = prefs.get(PREF_KEY, bestStd);
-
-    int bestIdx = 0;
-    for (int i = 0; i < CPP_STDS.length; i++)
-      if (CPP_STDS[i].equals(bestStd)) { bestIdx = i; break; }
-    final int maxIdx = bestIdx;
+    maxStdIdx = Math.max(0, java.util.Arrays.asList(CPP_STDS).indexOf(bestStd));
 
     stdCombo = new JComboBox<>(CPP_STDS);
     stdCombo.setRenderer(new javax.swing.DefaultListCellRenderer() {
@@ -157,7 +140,7 @@ public class CppEditor extends Editor {
           JList<?> list, Object value, int index, boolean isSelected, boolean cellHasFocus) {
         super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus);
         int checkIdx = index < 0 ? stdCombo.getSelectedIndex() : index;
-        boolean supported = checkIdx <= maxIdx;
+        boolean supported = checkIdx <= maxStdIdx;
         setEnabled(supported);
         setForeground(supported ? list.getForeground() : java.awt.Color.GRAY);
         return this;
@@ -165,7 +148,7 @@ public class CppEditor extends Editor {
     });
 
     String toSelect = bestStd;
-    for (int i = 0; i <= bestIdx; i++)
+    for (int i = 0; i <= maxStdIdx; i++)
       if (CPP_STDS[i].equals(savedStd)) { toSelect = savedStd; break; }
     stdCombo.setSelectedItem(toSelect);
     stdCombo.setFont(versionLabel.getFont());
@@ -178,9 +161,26 @@ public class CppEditor extends Editor {
 
     stdCombo.addActionListener(e -> {
       int sel = stdCombo.getSelectedIndex();
-      if (sel > maxIdx) { stdCombo.setSelectedIndex(maxIdx); return; }
-      prefs.put(PREF_KEY, (String) stdCombo.getSelectedItem());
+      if (sel > maxStdIdx) { stdCombo.setSelectedIndex(maxStdIdx); return; }
+      if (!settingStd) prefs.put(PREF_KEY, (String) stdCombo.getSelectedItem());
     });
+
+    // Ask g++ in the background what it supports. The first time there is no
+    // remembered answer, so the newest standard is picked once it is known.
+    new Thread(() -> {
+      boolean win = System.getProperty("os.name", "").toLowerCase().contains("win");
+      String detected = CppBuild.bestCppStd(CppBuild.findGpp(win));
+      prefs.put(PREF_KEY + ".cached_best", detected);
+      SwingUtilities.invokeLater(() -> {
+        maxStdIdx = Math.max(0, java.util.Arrays.asList(CPP_STDS).indexOf(detected));
+        if (prefs.get(PREF_KEY, null) == null || stdCombo.getSelectedIndex() > maxStdIdx) {
+          settingStd = true;
+          stdCombo.setSelectedItem(detected);
+          settingStd = false;
+        }
+        stdCombo.repaint();
+      });
+    }, "CppStdProbe").start();
 
     // Insert combo + small gap directly before the version label in the Box.
     int versionIdx = -1;
@@ -571,8 +571,11 @@ public class CppEditor extends Editor {
       } catch (InstallWizard.CancelledByUser e) {
         statusNotice("Cancelled.");
         deactivateRun();
-      } catch (Exception e) {
+      } catch (CppBuild.BuildFailed e) {
         statusError(e.getMessage());
+        deactivateRun();
+      } catch (Exception e) {
+        statusError(e.getMessage() != null ? e.getMessage() : e.toString());
         deactivateRun();
       }
     }).start();

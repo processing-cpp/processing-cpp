@@ -66,10 +66,6 @@ public class CppRunner {
         pb.environment().put("PROCESSING_SKETCH_NAME", sketchFolder.getName());
         pb.environment().put("PROCESSING_SKETCH_PATH",
             sketchFolder.getAbsolutePath().replace('\\', '/'));
-        System.err.println("[CppRunner] SKETCH_PATH=" + sketchFolder.getAbsolutePath());
-        // Copy sketch assets (root + data/) to binary dir so loadImage finds them
-        File binaryDir = binary.getParentFile();
-        copySketchAssets(sketchFolder, binaryDir);
         // Pass mode src/ dir so Processing.cpp can find fonts
         if (runtimeDir != null)
           // Pass the mode root (parent of src/) so fonts/ subdir is reachable
@@ -83,7 +79,7 @@ public class CppRunner {
         int code = process.waitFor();
         out.join();
         err.join();
-        if (code != 0 && code != 137 && code != 143) listener.statusError("Sketch exited with code " + code);
+        if (code != 0 && code != 137 && code != 143) listener.statusError(whyItStopped(code));
         else           listener.statusNotice("Sketch finished.");
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
@@ -92,50 +88,28 @@ public class CppRunner {
       }
     }).start();
   }
+  /** Exit codes of a crash in words; the console has whatever the sketch printed. */
+  private static String whyItStopped(int code) {
+    return switch (code) {
+      case 139, 0xC0000005 -> "The sketch crashed. It probably used a pointer that is null, or a position outside an array";
+      case 136, 0xC0000094 -> "The sketch crashed. It divided a whole number by zero";
+      case 134 -> "The sketch stopped because of an error. The console says which one";
+      default -> "The sketch stopped with code " + code;
+    };
+  }
   public void stop() {
     if (process != null && process.isAlive())
       process.destroyForcibly();
   }
   private void pipe(InputStream in, PrintStream out) {
-    try (BufferedReader br = new BufferedReader(new InputStreamReader(in))) {
-      String line;
-      while ((line = br.readLine()) != null)
-        out.println(line);
+    try (BufferedReader br = new BufferedReader(new InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8))) {
+      // As it comes: print() without a newline shows up right away
+      char[] text = new char[4096];
+      int n;
+      while ((n = br.read(text)) > 0) {
+        out.print(new String(text, 0, n));
+        out.flush();
+      }
     } catch (IOException ignored) {}
-  }
-  /** Copy sketch assets into sketchFolder/assets/ so Bevy's asset server finds them. */
-  private static void copySketchAssets(File sketchFolder, File destDir) {
-    // Bevy looks for assets in ./assets/ relative to the working dir (sketchFolder).
-    // Copy sketch root files and data/ contents into sketchFolder/assets/.
-    File assetsDir = new File(sketchFolder, "assets");
-    assetsDir.mkdirs();
-    // Copy files in sketch root
-    File[] rootFiles = sketchFolder.listFiles();
-    if (rootFiles != null) {
-      for (File f : rootFiles) {
-        if (f.isFile() && !f.getName().endsWith(".pde") && !f.getName().endsWith(".cpp")
-            && !f.getName().endsWith(".h") && !f.getName().endsWith(".o")) {
-          try {
-            Files.copy(f.toPath(), new File(assetsDir, f.getName()).toPath(),
-                StandardCopyOption.REPLACE_EXISTING);
-          } catch (IOException e) { /* ignore */ }
-        }
-      }
-    }
-    // Copy data/ contents into assets/ too
-    File dataDir = new File(sketchFolder, "data");
-    if (dataDir.isDirectory()) {
-      File[] dataFiles = dataDir.listFiles();
-      if (dataFiles != null) {
-        for (File f : dataFiles) {
-          if (f.isFile()) {
-            try {
-              Files.copy(f.toPath(), new File(assetsDir, f.getName()).toPath(),
-                  StandardCopyOption.REPLACE_EXISTING);
-            } catch (IOException e) { /* ignore */ }
-          }
-        }
-      }
-    }
   }
 }

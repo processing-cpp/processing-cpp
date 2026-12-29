@@ -24,9 +24,8 @@ import java.util.regex.*;
  * <p>After a longer debounce ({@value #GPP_DEBOUNCE_MS} ms), the full
  * pipeline is run ({@link CppBuild#generateSketchOutput}), the resulting C++
  * is written to a temp file, and {@code g++ -fsyntax-only} is invoked.  This
- * catches type errors, undeclared identifiers, etc.  A precompiled header
- * (PCH) for {@code Processing.h} is built once and reused to keep this phase
- * fast.
+ * catches type errors, undeclared identifiers, etc.  {@link CppPch} keeps this
+ * phase fast.
  *
  * <p>Both phases report problems via the same {@link Consumer<List<Problem>>}
  * callback, replacing the previous set of problems atomically.
@@ -59,13 +58,14 @@ public class CppLinter {
   private final Consumer<List<Problem>> consumer;
   private final CppMode mode;
 
-  private volatile File pchFile; // cached PCH path
+  private final java.util.function.Supplier<String> std;
   private volatile boolean parseHadErrors = false; // set by Phase 1, read by Phase 2
 
   // ── Constructor ───────────────────────────────────────────────────────────
 
-  public CppLinter(CppMode mode, Consumer<List<Problem>> consumer) {
+  public CppLinter(CppMode mode, java.util.function.Supplier<String> std, Consumer<List<Problem>> consumer) {
     this.mode     = mode;
+    this.std      = std;
     this.consumer = consumer;
   }
 
@@ -158,9 +158,10 @@ public class CppLinter {
   // ── Phase 2: g++ syntax check ─────────────────────────────────────────────
 
   private void runGppCheck(String source, int tabCount, int[] tabStartLines) {
-    // Syntax errors are already marked by Phase 1, on the right line. The
-    // compiler would only add follow-on errors, so leave those marks alone.
-    if (parseHadErrors) return;
+    // Phase 1 can only say "syntax error". The compiler's first error says which
+    // one, and none at all means the parser didn't know some valid C++. The
+    // errors after the first would only follow from it.
+    boolean firstOnly = parseHadErrors;
     List<Problem> problems = new ArrayList<>();
     Path tmp = null;
     boolean gppRan = false;  // true only if g++ actually produced output we could parse
@@ -181,8 +182,6 @@ public class CppLinter {
         return; // keep Phase 1 results
       }
 
-      File gch = ensurePch(runtimeDir, processingH, gpp);
-
       // Generate C++ via the pipeline — if this throws, parse errors are
       // already shown from Phase 1, so just keep them.
       String lintSource;
@@ -199,12 +198,14 @@ public class CppLinter {
       List<String> cmd = new ArrayList<>();
       cmd.add(gpp);
       cmd.add("-fsyntax-only");
-      cmd.add("-std=" + CppBuild.bestCppStd(gpp));
+      cmd.add("-std=" + std.get());
+      cmd.add("-O2");   // the same flags as Run, so both use one precompiled Processing.h
       cmd.add("-I"); cmd.add(runtimeDir.getAbsolutePath());
       File bundledInc = new File(runtimeDir.getParentFile(), "libs/include");
-      if (bundledInc.exists() && isWin) { cmd.add("-I"); cmd.add(bundledInc.getAbsolutePath()); }
-      if (gch != null) { cmd.add("-I"); cmd.add(gch.getParentFile().getAbsolutePath()); }
+      if (bundledInc.exists()) { cmd.add("-I"); cmd.add(bundledInc.getAbsolutePath()); }
+      if (isWin) cmd.add("-DGLEW_STATIC");
       cmd.add(tmp.toAbsolutePath().toString());
+      CppPch.addTo(cmd, runtimeDir);
 
       ProcessBuilder pb = CppBuild.toolchainEnv(new ProcessBuilder(cmd));
       pb.redirectErrorStream(true);
@@ -214,11 +215,22 @@ public class CppLinter {
       gppRan = true;
 
       String output = new String(raw);
+      if (firstOnly && output.contains("error:")) {
+        CppErrors.Spot spot = CppErrors.diagnose(source, output);
+        if (spot.hit() != null && spot.line() > 0) {
+          int tab = 0;
+          for (int i = tabCount - 1; i > 0; i--) if (spot.line() >= tabStartLines[i]) { tab = i; break; }
+          problems.add(new CppProblem(true, tab, spot.line() - tabStartLines[tab], 0, -1, spot.hit().text()));
+          output = "";
+        }
+      }
       for (String line : output.split("\n")) {
         Matcher m = GCC_DIAG.matcher(line);
         if (!m.find()) continue;
         int     rawLine = Integer.parseInt(m.group(1));
         boolean isErr   = "error".equals(m.group(2));
+        if (firstOnly && !isErr) continue;
+        rawLine = CppErrors.semicolonLine(source, rawLine, m.group(3));
         String  msg     = CppErrors.describe(m.group(3), CppBuild.rewriteGccError(m.group(3).trim()));
 
         // Map rawLine back to tab + local line
@@ -233,6 +245,7 @@ public class CppLinter {
         }
         if (lineInTab < 0) continue;
         problems.add(new CppProblem(isErr, tabIdx, lineInTab, 0, -1, msg));
+        if (firstOnly) break;
       }
     } catch (Exception e) {
       System.err.println("[CppLinter] Phase 2 error: " + e);
@@ -253,36 +266,6 @@ public class CppLinter {
   /** Phase-1 delivery — push parse errors immediately. */
   private void deliverPhaseOne(List<Problem> problems) {
     javax.swing.SwingUtilities.invokeLater(() -> consumer.accept(problems));
-  }
-
-  // ── PCH management ───────────────────────────────────────────────────────
-
-  private File ensurePch(File runtimeDir, File processingH, String gpp) {
-    if (pchFile != null && pchFile.exists()) return pchFile;
-
-    String os  = System.getProperty("os.name", "").toLowerCase();
-    String sub = os.contains("win")  ? "cache/windows-x64"
-               : os.contains("mac")  ? "cache/macos-" +
-                 (System.getProperty("os.arch","").contains("aarch64") ? "arm64" : "x64")
-               : "cache/linux-x64";
-    File cacheDir = new File(runtimeDir.getParentFile(), sub);
-    cacheDir.mkdirs();
-    File gch = new File(cacheDir, "Processing.h.gch");
-    if (gch.exists()) { pchFile = gch; return gch; }
-
-    try {
-      ProcessBuilder pb = CppBuild.toolchainEnv(new ProcessBuilder(
-          gpp, "-x", "c++-header", "-std=c++23",
-          "-I", runtimeDir.getAbsolutePath(),
-          processingH.getAbsolutePath(),
-          "-o", gch.getAbsolutePath()));
-      pb.redirectErrorStream(true);
-      Process proc = pb.start();
-      proc.getInputStream().readAllBytes();
-      proc.waitFor(30, TimeUnit.SECONDS);
-      if (proc.exitValue() == 0) { pchFile = gch; return gch; }
-    } catch (Exception ignored) {}
-    return null;
   }
 
   // ── Source helpers ────────────────────────────────────────────────────────

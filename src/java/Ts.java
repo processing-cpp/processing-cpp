@@ -108,6 +108,18 @@ public final class Ts {
   /** Parse UTF-8 source; returns opaque tree handle, or 0 on failure. */
   public static native long parse(String source);
 
+  /**
+   * Parse with one byte for each char, so that the tree's byte offsets are also
+   * positions in the Java string. The callers cut the source with substring(): with
+   * plain parse(), one "ñ" or "→" in a sketch, even in a comment, shifted everything
+   * after it. The tree has no text of its own, so what the letter was doesn't matter.
+   */
+  public static long parseChars(String source) {
+    StringBuilder ascii = new StringBuilder(source);
+    for (int i = 0; i < ascii.length(); i++) if (ascii.charAt(i) > 127) ascii.setCharAt(i, 'x');
+    return parse(ascii.toString());
+  }
+
   /** Free a tree returned by parse(). */
   public static native void freeTree(long tree);
 
@@ -179,7 +191,7 @@ public final class Ts {
 
   /** Parse and immediately check for syntax errors. */
   public static boolean hasErrors(String source) {
-    long tree = parse(source);
+    long tree = parseChars(source);
     if (tree == 0) return true;
     try {
       long[] root = rootNode(tree);

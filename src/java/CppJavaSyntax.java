@@ -14,6 +14,9 @@ import java.util.Set;
  *   int("42")          ->  parseInt("42")          (in C++ int(...) is a cast, which can't
  *   float("2.5")       ->  parseFloat("2.5")        take a string literal)
  *   boolean("true")    ->  parseBoolean("true")
+ *   final int N = 5;   ->  const int N = 5;
+ *   class A { ... }    ->  class A { ... };        (C++ wants the semicolon; Java has none)
+ *   'ñ'                ->  u'ñ'                    (one letter, not two bytes)
  *
  * Built on {@link CppLexer}, so strings, chars, comments and directives are
  * never touched, and every replacement stays on its own line.
@@ -31,8 +34,10 @@ final class CppJavaSyntax {
       "int", "parseInt", "float", "parseFloat", "boolean", "parseBoolean");
 
   static String rewrite(String src) {
-    if (src.indexOf('#') < 0 && src.indexOf('.') < 0 && src.indexOf('"') < 0) return src;
+    if (src.indexOf('#') < 0 && src.indexOf('.') < 0 && src.indexOf('"') < 0
+        && src.indexOf("final") < 0 && src.indexOf('}') < 0 && src.indexOf('\'') < 0) return src;
     List<CppLexer.Token> toks = CppLexer.tokenize(src);
+    Set<Integer> classEnds = classesMissingSemicolon(toks);
     StringBuilder out = new StringBuilder(src.length() + 32);
     int k = 0;
     while (k < toks.size()) {
@@ -43,7 +48,15 @@ final class CppJavaSyntax {
           int used = rewriteIdent(toks, k, out);
           if (used == 0) { out.append(t.text()); k++; } else k += used;
         }
-        default -> { out.append(t.text()); k++; }
+        default -> {
+          // 'ñ' -> u'ñ': C++ reads it as two letters in one number
+          String s = t.text();
+          if (s.length() == 3 && s.charAt(0) == '\'' && s.charAt(1) > 127
+              && (out.isEmpty() || !Character.isLetterOrDigit(out.charAt(out.length() - 1)))) out.append('u');
+          out.append(s);
+          if (classEnds.contains(k)) out.append(';');
+          k++;
+        }
       }
     }
     return out.toString();
@@ -53,6 +66,16 @@ final class CppJavaSyntax {
   private static int rewriteIdent(List<CppLexer.Token> toks, int k, StringBuilder out) {
     CppLexer.Token t = toks.get(k);
     if (isMemberAccess(toks, k)) return 0;   // obj.Math, ns::thread, p->String: not ours
+
+    // final int N  ->  const int N. C++'s own "void f() final {" and "class A final {" have
+    // no name after the word, so they stay.
+    if (t.is("final")) {
+      int next = nextSignificant(toks, k);
+      if (next < 0 || toks.get(next).kind() != CppLexer.Kind.IDENT || toks.get(next).is("override")
+          || toks.get(next).is("class") || toks.get(next).is("struct")) return 0;
+      out.append("const");
+      return 1;
+    }
 
     // Math . abs  ->  Math :: abs
     if (STATIC_CLASSES.contains(t.text())) {
@@ -97,6 +120,35 @@ final class CppJavaSyntax {
       return close - k + 1;
     }
     return 0;
+  }
+
+  /**
+   * Closing braces of top-level classes, structs, unions and enums that need a
+   * semicolon: the next code starts on a later line, or there is none. On the
+   * same line, "class A { } a;" declares a variable and stays as it is.
+   */
+  private static Set<Integer> classesMissingSemicolon(List<CppLexer.Token> toks) {
+    Set<Integer> ends = new java.util.HashSet<>();
+    int depth = 0;
+    boolean type = false;      // inside "class A : public B", before its brace
+    boolean body = false;      // inside that class's braces
+    for (int k = 0; k < toks.size(); k++) {
+      CppLexer.Token t = toks.get(k);
+      if (!t.significant()) continue;
+      if (depth == 0 && t.kind() == CppLexer.Kind.IDENT) {
+        if (t.is("class") || t.is("struct") || t.is("union") || t.is("enum")) type = true;
+      } else if (depth == 0 && (t.is(";") || t.is("(") || t.is("="))) {
+        type = false;          // a declaration, or a function returning a struct
+      }
+      if (t.is("{")) {
+        if (depth++ == 0) { body = type; type = false; }
+      } else if (t.is("}") && depth > 0 && --depth == 0 && body) {
+        body = false;
+        int next = nextSignificant(toks, k);
+        if (next < 0 || (!toks.get(next).is(";") && hasNewline(toks, k, next))) ends.add(k);
+      }
+    }
+    return ends;
   }
 
   private static boolean isMemberAccess(List<CppLexer.Token> toks, int k) {

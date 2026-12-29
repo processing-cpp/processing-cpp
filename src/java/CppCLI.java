@@ -62,7 +62,8 @@ public class CppCLI {
 
     String input = new String(System.in.readAllBytes(), StandardCharsets.UTF_8);
     try {
-      System.out.print(CppBuild.generateSketchOutput(input));
+      // UTF-8 whatever the system's language is, or "ñ" becomes "?"
+      new java.io.PrintStream(System.out, true, StandardCharsets.UTF_8).print(CppBuild.generateSketchOutput(input));
     } catch (Exception e) {
       System.err.println("Error: " + e.getMessage());
       System.exit(1);

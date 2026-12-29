@@ -258,7 +258,7 @@ public class CppExport {
         Process p = pb.start();
         StringBuilder out = new StringBuilder();
         try (java.io.BufferedReader br = new java.io.BufferedReader(
-            new java.io.InputStreamReader(p.getInputStream()))) {
+            new java.io.InputStreamReader(p.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
           String line;
           while ((line = br.readLine()) != null) {
             System.out.println("[install] " + line);
@@ -297,7 +297,7 @@ public class CppExport {
 
     // Use writeSketch() to preprocess the sketch into Sketch_run.cpp
     java.util.List<File> sources = new java.util.ArrayList<>();
-    File exportBuildDir = sketch.makeTempFolder();
+    sketch.makeTempFolder();
     try {
       // writeSketch produces Sketch_run.cpp with all preprocessing done
       CppBuild helper = new CppBuild(sketch, mode);
@@ -309,19 +309,8 @@ public class CppExport {
         throw new Exception("Sketch_run.cpp not found after writeSketch");
       }
     } catch (Exception ex) {
-      // Fallback: copy .pde as .cpp
-      for (processing.app.SketchCode sc : sketch.getCode()) {
-        File f = sc.getFile();
-        if (f != null && f.exists()) {
-          String name = f.getName().replaceAll("\\.pde$", ".cpp");
-          File cpp = new File(exportBuildDir, name);
-          try {
-            java.nio.file.Files.copy(f.toPath(), cpp.toPath(),
-              java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            sources.add(cpp);
-          } catch (Exception ignored) {}
-        }
-      }
+      listener.statusError("Could not export: " + ex.getMessage());
+      return;
     }
     if (sources.isEmpty()) { listener.statusError("No source files"); return; }
 
@@ -469,13 +458,18 @@ public class CppExport {
       if (resFile != null) cmd.add(resFile.getAbsolutePath());
     }
 
+    // FreeType letters: only when the cached Processing.o was built with them
+    File ftMarker = new File(exportCache, "freetype.flags");
+    if (cachedProcessingO.exists() && ftMarker.exists())
+      for (String f : Files.readString(ftMarker.toPath()).trim().split("\\s+"))
+        if (!f.isEmpty()) cmd.add(f);
+
     if (t.isWindows)      addWinFlags(cmd);
     else if (t==ExportTarget.MACOS_X64 || t==ExportTarget.MACOS_ARM64) addMacFlags(cmd);
     else                  addLinuxFlags(cmd);
 
     cmd.add("-o"); cmd.add(binOut.getAbsolutePath());
 
-    System.out.println("$ " + String.join(" ", cmd));
     File lpCopy = null;
     if (lpExport) {
       // the library goes next to the program, and the program finds it there
@@ -489,16 +483,24 @@ public class CppExport {
       if (!t.isWindows) cmd.add(mac ? "-Wl,-rpath,@executable_path" : "-Wl,-rpath,$ORIGIN");
       cmd.add("-lprocessing");
     }
-    ProcessBuilder pb = new ProcessBuilder(cmd);
+    ProcessBuilder pb = CppBuild.toolchainEnv(new ProcessBuilder(cmd));
     pb.redirectErrorStream(true);
     pb.directory(sketch.getFolder());
     Process p = pb.start();
     StringBuilder log = new StringBuilder();
     try (java.io.BufferedReader br = new java.io.BufferedReader(
-        new java.io.InputStreamReader(p.getInputStream()))) {
+        new java.io.InputStreamReader(p.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
       String line; while ((line=br.readLine())!=null) { System.out.println(line); log.append(line).append("\n"); }
     }
     if (p.waitFor() != 0) throw new Exception(log.substring(0, Math.min(400, log.length())));
+
+    // Copy data/ first: the AppImage and the Mac app pack it from here
+    File data = new File(sketch.getFolder(), "data");
+    if (data.exists()) copyDir(data, new File(dir, "data"));
+
+    // Copy font
+    File fontSrc = new File(runtimeDir.getParentFile(), "fonts/ProcessingSansPro-Regular.ttf");
+    if (fontSrc.exists()) copyFile(fontSrc, new File(dir, "ProcessingSansPro-Regular.ttf"));
 
     // Post-build
     if (t.isWindows) { mkBat(dir, binName); } // no DLLs needed - statically linked
@@ -512,14 +514,6 @@ public class CppExport {
       boolean madeAppImage = appImageWanted && mkAppImage(dir, binName, skName, iconPath, listener);
       if (!madeAppImage) mkSh(dir, binName); // fallback to run.sh
     }
-
-    // Copy data/
-    File data = new File(sketch.getFolder(), "data");
-    if (data.exists()) copyDir(data, new File(dir, "data"));
-
-    // Copy font
-    File fontSrc = new File(runtimeDir.getParentFile(), "fonts/ProcessingSansPro-Regular.ttf");
-    if (fontSrc.exists()) copyFile(fontSrc, new File(dir, "ProcessingSansPro-Regular.ttf"));
   }
 
   private void addLinuxFlags(java.util.List<String> cmd) {
@@ -531,12 +525,14 @@ public class CppExport {
     if (staticGlfw && staticGlew) {
       cmd.add("-Wl,-Bstatic"); cmd.add("-lglfw3"); cmd.add("-lGLEW");
       cmd.add("-Wl,-Bdynamic");
+      // what the static GLFW needs. The shared one brings its own, and on Ubuntu
+      // installing it doesn't install the files to link these with
+      cmd.add("-lX11"); cmd.add("-lXrandr"); cmd.add("-lXi");
+      cmd.add("-lXxf86vm"); cmd.add("-lXinerama"); cmd.add("-lXcursor");
     } else {
       cmd.add("-lglfw"); cmd.add("-lGLEW");
     }
     cmd.add("-lGL"); cmd.add("-lm"); cmd.add("-ldl"); cmd.add("-lpthread");
-    cmd.add("-lX11"); cmd.add("-lXrandr"); cmd.add("-lXi");
-    cmd.add("-lXxf86vm"); cmd.add("-lXinerama"); cmd.add("-lXcursor");
     cmd.add("-static-libgcc"); cmd.add("-static-libstdc++");
   }
 
@@ -703,6 +699,11 @@ public class CppExport {
       }
       pw.println("</dict></plist>");
     }
+    // the app starts in / when opened from Finder, and looks next to the program
+    File data = new File(dir, "data");
+    if (data.exists()) copyDir(data, new File(macosDir, "data"));
+    File font = new File(dir, "ProcessingSansPro-Regular.ttf");
+    if (font.exists()) copyFile(font, new File(macosDir, font.getName()));
     // run.sh inside bundle
     File sh = new File(macosDir, "run.sh");
     try (PrintWriter pw = new PrintWriter(sh)) {
@@ -786,9 +787,10 @@ public class CppExport {
       }
     }
     if (needsLinux) {
-      boolean glfwOk = new File("/usr/lib/libglfw3.a").exists()
-                    || new File("/usr/lib/libglfw.so").exists();
-      if (!glfwOk) {
+      // by the headers: Ubuntu keeps the libraries in a folder of their own, and
+      // looking only in /usr/lib asked for the password on every export
+      boolean libsOk = new File("/usr/include/GLFW/glfw3.h").exists() && new File("/usr/include/GL/glew.h").exists();
+      if (!libsOk) {
         listener.statusNotice("Installing Linux native libs...");
         try {
           String cmd = cmdExists("pacman")
@@ -850,9 +852,11 @@ public class CppExport {
       File iconDst = new File(appDir, iconName + ".png");
       if (iconPath != null && !iconPath.isEmpty() && new File(iconPath).exists()) {
         copyFile(new File(iconPath), iconDst);
-      } else if (cmdExists("convert")) {
-        new ProcessBuilder("convert", "-size", "256x256", "xc:#3366cc",
-          iconDst.getAbsolutePath()).redirectErrorStream(true).start().waitFor();
+      } else {   // appimagetool stops without one
+        java.awt.image.BufferedImage plain = new java.awt.image.BufferedImage(256, 256, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        java.awt.Graphics g = plain.getGraphics();
+        g.setColor(new java.awt.Color(0x3366cc)); g.fillRect(0, 0, 256, 256); g.dispose();
+        javax.imageio.ImageIO.write(plain, "png", iconDst);
       }
       // .DirIcon is required for Dolphin/Nautilus to show the icon
       if (iconDst.exists()) copyFile(iconDst, new File(appDir, ".DirIcon"));
@@ -894,7 +898,7 @@ public class CppExport {
       StringBuilder log = new StringBuilder();
       Process p = pb.start();
       try (java.io.BufferedReader br = new java.io.BufferedReader(
-          new java.io.InputStreamReader(p.getInputStream()))) {
+          new java.io.InputStreamReader(p.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
         String line;
         while ((line = br.readLine()) != null) {
           System.out.println("[appimage] " + line);
@@ -1009,7 +1013,7 @@ public class CppExport {
       wpb.redirectErrorStream(true);
       Process wp = wpb.start();
       try (java.io.BufferedReader br = new java.io.BufferedReader(
-          new java.io.InputStreamReader(wp.getInputStream()))) {
+          new java.io.InputStreamReader(wp.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
         String line; while ((line=br.readLine())!=null) windresLog.append(line).append('\n');
       }
       int rc2 = wp.waitFor();

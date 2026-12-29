@@ -133,7 +133,7 @@ public final class TsEngine {
    * calling {@link ParseResult#close()} when done to free the native tree.
    */
   public ParseResult parse(String source) {
-    long tree = Ts.parse(source);
+    long tree = Ts.parseChars(source);
     return new ParseResult(source, tree);
   }
 

@@ -92,66 +92,77 @@ public class CppBuild {
 
     String stdOverride = (listener instanceof CppEditor ce) ? ce.getSelectedCppStd() : null;
     List<String> cmd = buildCommand(gpp, sketchSrc, binary, isWindows, isMac, stdOverride);
-    listener.statusNotice("$ " + String.join(" ", cmd));
-
     ProcessBuilder pb = toolchainEnv(new ProcessBuilder(cmd));
     pb.redirectErrorStream(true);
     pb.directory(buildDir);
     pb.environment().put("PROCESSING_SKETCH_PATH", sketch.getFolder().getAbsolutePath());
     Process proc = pb.start();
 
-    StringBuilder output = new StringBuilder();
-    int firstErrLine = -1;
-
-    try (BufferedReader br = new BufferedReader(
-             new InputStreamReader(proc.getInputStream()))) {
-      String line;
-      while ((line = br.readLine()) != null) {
-        output.append(line).append("\n");
-        if (firstErrLine < 0) {
-          Matcher m = ERR_LINE.matcher(line);
-          if (m.find()) {
-            try { firstErrLine = Integer.parseInt(m.group(1)); }
-            catch (NumberFormatException ignored) {}
-          }
-        }
-        if (shownHit == null && line.contains("error:")) {
-          CppErrors.Hit h0 = CppErrors.match(line);
-          if (h0 != null) { shownHit = h0; printDiagnostic(h0.text()); printDiagnostic("More: " + h0.url()); }
-        }
-        printDiagnostic(line);
-      }
-    }
-
+    String output = new String(proc.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
     int exit = proc.waitFor();
     if (exit != 0) {
-      if (firstErrLine > 0 && listener instanceof CppEditor ce) {
-        // firstErrLine is a line in all tabs joined together: find its tab
-        int tab = 0;
-        for (int i = tabStartLines.length - 1; i >= 0; i--)
-          if (firstErrLine >= tabStartLines[i]) { tab = i; break; }
-        final int ft = tab;
-        final int el = Math.max(1, firstErrLine - tabStartLines[tab] + 1);
+      // the first error decides what the status bar says; the ones after it often follow from it
+      CppErrors.Spot spot = CppErrors.diagnose(joinedSource, output);
+      CppErrors.Hit hit = spot.hit();
+      int errLine = spot.line();
+      String where = errLine > 0 ? tabLine(errLine) : null;
+
+      if (hit != null) {
+        printDiagnostic((where != null ? where + ": " : "") + hit.text());
+        if (hit.hasPage()) printDiagnostic("More: " + hit.url());
+        System.err.println();
+      }
+      for (String line : output.split("\n")) printDiagnostic(withTabNames(line));
+
+      if (errLine > 0 && listener instanceof CppEditor ce) {
+        final int ft = tabOf(errLine);
+        final int el = Math.max(1, errLine - tabStartLines[ft] + 1);
         javax.swing.SwingUtilities.invokeLater(() -> {
           if (sketch.getCurrentCodeIndex() != ft) sketch.setCurrentCode(ft);
           ce.highlightErrorLine(el);
         });
       }
-      CppErrors.Hit hit = shownHit != null ? shownHit : CppErrors.find(output.toString());
-      boolean alreadyShown = shownHit != null;
-      shownHit = null;
-      if (hit != null) {
-        if (!alreadyShown) { printDiagnostic(hit.text()); printDiagnostic("More: " + hit.url()); }
-        listener.statusError(hit.text());
-      } else {
-        listener.statusError("Build failed, see console for errors.");
-      }
-      throw new Exception(output.toString());
+      throw new BuildFailed(hit != null ? hit.text() : firstError(output));
     }
+    for (String line : output.split("\n")) printDiagnostic(withTabNames(line));   // warnings
 
     copyRuntimeAssets(binary, isWindows, isMac);
     listener.statusNotice("Built: " + binary.getName());
     return binary;
+  }
+
+  /** The sketch doesn't compile. The message is for the status bar; the console has the rest. */
+  static class BuildFailed extends Exception {
+    BuildFailed(String message) { super(message); }
+  }
+
+  /** All tabs joined together, as g++ counts lines in it. */
+  private String joinedSource = "";
+
+  private int tabOf(int joinedLine) {
+    for (int i = tabStartLines.length - 1; i > 0; i--) if (joinedLine >= tabStartLines[i]) return i;
+    return 0;
+  }
+
+  /** "Ball.pde:12" for a line in the joined tabs. */
+  private String tabLine(int joinedLine) {
+    int tab = tabOf(joinedLine);
+    return sketch.getCode(tab).getFileName() + ":" + (joinedLine - tabStartLines[tab] + 1);
+  }
+
+  /** g++ sees one file called sketch.pde; name the tab and the line in it instead. */
+  private String withTabNames(String line) {
+    line = line.replaceFirst("^(In file included from |\\s+from )?sketch\\.pde: ", "$1");
+    return SKETCH_LINE.matcher(line).replaceAll(m ->
+        Matcher.quoteReplacement(tabLine(Integer.parseInt(m.group(1)))));
+  }
+
+  private static String firstError(String output) {
+    for (String line : output.split("\n")) {
+      int at = line.indexOf("error: ");
+      if (at >= 0) return rewriteGccError(line.substring(at + 7).trim());
+    }
+    return "Build failed. The console has the details.";
   }
 
   /**
@@ -188,18 +199,14 @@ public class CppBuild {
 
     // 2. Sanitise
     String sanitised = sanitise(raw.toString());
+    joinedSource = sanitised;
 
     // 3-5. Parse → analyse → emit
     TsEngine engine = TsEngine.getOrNull();
     if (engine == null) throw new Exception("tree-sitter native library not available — rebuild the .so in native/");
     String cpp;
     try (TsEngine.ParseResult result = engine.parse(sanitised)) {
-      if (result.hasErrors()) {
-        // Tree-sitter error-recovery means we still get a partial tree;
-        // proceed but mark the line for the editor.
-        // (g++ will produce a clearer error message anyway.)
-        listener.statusNotice("Parse warnings — proceeding with partial tree.");
-      }
+      // With syntax errors there is still a partial tree, and g++ says what is wrong.
       SketchAnalysis analysis = SketchAnalyzer.analyse(result);
       headerLineCount = 0; // #line directives map errors to sketch lines
       cpp = SketchEmitter.emit(analysis, result);
@@ -238,8 +245,7 @@ public class CppBuild {
 
   // ── Error pattern ─────────────────────────────────────────────────────────
 
-  private static final Pattern ERR_LINE = Pattern.compile(
-      "sketch\\.pde:(\\d+):\\d+:\\s+error:");
+  private static final Pattern SKETCH_LINE = Pattern.compile("\\bsketch\\.pde:(\\d+)");
 
   // ── g++ error rewriting ───────────────────────────────────────────────────
 
@@ -249,7 +255,7 @@ public class CppBuild {
    */
   public static String rewriteGccError(String msg) {
     msg = msg.replace("Processing::", "");
-    msg = msg.replace("struct PSketch", "sketch");
+    msg = msg.replace("struct PSketch", "sketch").replace("PSketch::", "");
     return msg;
   }
 
@@ -280,17 +286,10 @@ public class CppBuild {
     }
 
     // Cached Processing.o
-    String os = System.getProperty("os.name", "").toLowerCase();
-    String cacheSubDir = os.contains("win")  ? "cache/windows-x64"
-                       : os.contains("mac")  ? "cache/macos-" +
-                         (System.getProperty("os.arch","").contains("aarch64")
-                             ? "arm64" : "x64")
-                       : "cache/linux-x64";
-    if (lp) cacheSubDir += "-libprocessing";
-    File cacheDir    = new File(runtimeDir.getParentFile(), cacheSubDir);
+    File cacheDir    = engineCacheDir(runtimeDir, lp);
     File processingO = new File(cacheDir, "Processing.o");
     File defaultsO   = new File(cacheDir, "Processing_defaults.o");
-    if (lp && !processingO.exists()) buildLibProcessingCache(gpp, std, cacheDir);
+    if (lp && !engineIsCurrent(runtimeDir, cacheDir)) buildEngine(gpp, runtimeDir, true);
 
     cmd.add(src.getAbsolutePath());
     if (processingO.exists()) cmd.add(processingO.getAbsolutePath());
@@ -337,6 +336,7 @@ public class CppBuild {
       cmd.add("-DPROCESSING_DEBUG");
     }
 
+    CppPch.addTo(cmd, runtimeDir);
     return cmd;
   }
 
@@ -427,37 +427,92 @@ public class CppBuild {
     return out;
   }
 
-  /** One-time build of Processing.o / Processing_defaults.o with the backend define. */
-  private void buildLibProcessingCache(String gpp, String std, File cacheDir) throws Exception {
-    cacheDir.mkdirs();
-    for (String name : new String[]{"Processing", "Processing_defaults"}) {
-      File src = new File(runtimeDir, name + ".cpp");
-      if (!src.exists()) continue;
-      List<String> c = new ArrayList<>(List.of(gpp, "-std=" + std, "-O2", "-c",
-          "-DCPPMODE_BACKEND_LIBPROCESSING", "-DPROCESSING_HAS_STB_IMAGE", "-DPROCESSING_HAS_STB_TRUETYPE"));
-      // header folder before the runtime folder (see buildCommand)
-      for (File inc : libProcessingIncludes()) { c.add("-I"); c.add(inc.getAbsolutePath()); }
-      c.add("-I"); c.add(runtimeDir.getAbsolutePath());
-      // FreeType letters, when build-cache.py found FreeType for the OpenGL cache
-      File ftSrc = new File(runtimeDir.getParentFile(), "cache/linux-x64/freetype.flags");
-      if (name.equals("Processing") && ftSrc.exists() && new File("/usr/include/freetype2").isDirectory()) {
-        c.add("-I/usr/include/freetype2"); c.add("-DPROCESSING_USE_FREETYPE");
-        java.nio.file.Files.copy(ftSrc.toPath(), new File(cacheDir, "freetype.flags").toPath(),
-            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-      }
-      File bundledInc = new File(runtimeDir.getParentFile(), "libs/include");
-      if (bundledInc.exists()) { c.add("-I"); c.add(bundledInc.getAbsolutePath()); }
-      c.add(src.getAbsolutePath());
-      c.add("-o"); c.add(new File(cacheDir, name + ".o").getAbsolutePath());
-      System.err.println("[CppMode] building libprocessing cache: " + name + ".o");
-      Process pr = toolchainEnv(new ProcessBuilder(c)).redirectErrorStream(true).start();
-      String log = new String(pr.getInputStream().readAllBytes());
-      if (pr.waitFor() != 0) {
-        System.err.println(log);
-        throw new Exception("libprocessing cache build failed for " + name + ".cpp");
-      }
+  /** Where Processing.o is for this computer and renderer. */
+  static File engineCacheDir(File runtimeDir, boolean lp) {
+    String os = System.getProperty("os.name", "").toLowerCase();
+    String name = os.contains("win") ? "windows-x64"
+                : os.contains("mac") ? "macos-" + (System.getProperty("os.arch", "").contains("aarch64") ? "arm64" : "x64")
+                : "linux-x64";
+    return new File(runtimeDir.getParentFile(), "cache/" + name + (lp ? "-libprocessing" : ""));
+  }
+
+  /**
+   * Whether Processing.o is there and, if it was built on this computer, whether it was
+   * built from the source as it is now. The release's own has no note of its source, and
+   * its dates say nothing after unzipping, so it is trusted.
+   */
+  static boolean engineIsCurrent(File runtimeDir, File cacheDir) {
+    if (!new File(cacheDir, "Processing.o").exists()) return false;
+    File note = new File(cacheDir, ENGINE_NOTE);
+    try {
+      return !note.exists() || Files.readString(note.toPath()).trim().equals(engineSource(runtimeDir));
+    } catch (Exception e) {
+      return true;
     }
   }
+  private static final String ENGINE_NOTE = "source.txt";   // build-cache.py writes it too
+
+  private static String engineSource(File runtimeDir) throws Exception {
+    java.security.MessageDigest sha = java.security.MessageDigest.getInstance("SHA-1");
+    for (String n : new String[]{"LibProcessingBackend.h", "Processing.cpp", "Processing.h", "ProcessingBackend.h", "Processing_defaults.cpp"}) {
+      File f = new File(runtimeDir, n);
+      if (f.exists()) sha.update(Files.readAllBytes(f.toPath()));
+    }
+    return java.util.HexFormat.of().formatHex(sha.digest());
+  }
+
+  /** Builds Processing.o and Processing_defaults.o on this computer. One at a time. */
+  static void buildEngine(String gpp, File runtimeDir, boolean lp) throws Exception {
+    synchronized (ENGINE_LOCK) {
+      File cacheDir = engineCacheDir(runtimeDir, lp);
+      if (engineIsCurrent(runtimeDir, cacheDir)) return;   // the other one just made it
+      cacheDir.mkdirs();
+      String source = engineSource(runtimeDir), std = bestCppStd(gpp);
+      File ftMarker = new File(cacheDir, "freetype.flags");
+      if (lp && !ftMarker.exists()) {
+        // FreeType letters, when build-cache.py found FreeType for the OpenGL cache
+        File gl = new File(engineCacheDir(runtimeDir, false), "freetype.flags");
+        if (gl.exists()) Files.copy(gl.toPath(), ftMarker.toPath());
+      }
+      for (String name : new String[]{"Processing", "Processing_defaults"}) {
+        File src = new File(runtimeDir, name + ".cpp");
+        if (!src.exists()) continue;
+        List<String> c = new ArrayList<>(List.of(gpp, "-std=" + std, "-O2", "-w", "-c",
+            "-DPROCESSING_HAS_STB_IMAGE", "-DPROCESSING_HAS_STB_TRUETYPE"));
+        if (lp) {
+          c.add("-DCPPMODE_BACKEND_LIBPROCESSING");
+          // header folder before the runtime folder (see buildCommand)
+          for (File inc : libProcessingIncludes()) { c.add("-I"); c.add(inc.getAbsolutePath()); }
+        }
+        c.add("-I"); c.add(runtimeDir.getAbsolutePath());
+        if (name.equals("Processing") && ftMarker.exists()) {
+          if (new File("/usr/include/freetype2").isDirectory()) { c.add("-I/usr/include/freetype2"); c.add("-DPROCESSING_USE_FREETYPE"); }
+          else ftMarker.delete();
+        }
+        File bundledInc = new File(runtimeDir.getParentFile(), "libs/include");
+        if (bundledInc.exists()) { c.add("-I"); c.add(bundledInc.getAbsolutePath()); }
+        for (String brew : new String[]{"/opt/homebrew/include", "/usr/local/include"})
+          if (System.getProperty("os.name", "").contains("Mac") && new File(brew).isDirectory()) { c.add("-I"); c.add(brew); }
+        c.add(src.getAbsolutePath());
+        // to a file of its own first: a Run in the meantime must not link half of one
+        File out = new File(cacheDir, name + ".o"), tmp = File.createTempFile(name, ".tmp", cacheDir);
+        try {
+          c.add("-o"); c.add(tmp.getAbsolutePath());
+          Process pr = toolchainEnv(new ProcessBuilder(c)).redirectErrorStream(true).start();
+          engineBuild = pr;
+          String log = new String(pr.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+          if (pr.waitFor() != 0) throw new Exception("Could not build " + name + ".cpp:\n" + log);
+          Files.move(tmp.toPath(), out.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+          engineBuild = null;
+          tmp.delete();
+        }
+      }
+      Files.writeString(new File(cacheDir, ENGINE_NOTE).toPath(), source + "\n");
+    }
+  }
+  private static final Object ENGINE_LOCK = new Object();
+  static volatile Process engineBuild = null;
 
   private static void addWindowsLinkFlags(List<String> cmd) {
     cmd.addAll(List.of("-lglfw3", "-lglew32", "-lopengl32", "-lgdi32",
@@ -498,7 +553,7 @@ public class CppBuild {
   private static int gppMajorVersion(String gpp) {
     try {
       Process p = Runtime.getRuntime().exec(new String[]{gpp, "--version"});
-      String out = new String(p.getInputStream().readAllBytes());
+      String out = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
       Matcher m = Pattern.compile("(\\d+)\\.\\d+\\.\\d+").matcher(out);
       return m.find() ? Integer.parseInt(m.group(1)) : -1;
     } catch (Exception e) { return -1; }
@@ -523,9 +578,6 @@ public class CppBuild {
   }
 
   // ── g++ availability check ────────────────────────────────────────────────
-
-  // error code already printed during this build (shown above the compiler's text)
-  private static CppErrors.Hit shownHit;
 
   private void checkGppAvailable(RunnerListener listener) throws Exception {
     String os = System.getProperty("os.name", "").toLowerCase();

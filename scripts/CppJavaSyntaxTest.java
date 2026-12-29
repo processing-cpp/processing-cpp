@@ -35,6 +35,17 @@ public class CppJavaSyntaxTest {
     check("int a = int(3.7f); float b = float(x); int c = int(s); std::function<int(int)> fn;", "int a = int(3.7f); float b = float(x); int c = int(s); std::function<int(int)> fn;");
     check("int d = int(\"4\" + s); p.int(\"x\"); int(*fp)(\"q\");", "int d = int(\"4\" + s); p.int(\"x\"); int(*fp)(\"q\");");
     check("float g = float(u8\"1.5\");", "float g = float(u8\"1.5\");");
+    check("final int N = 5; static final float G = 9.8;", "const int N = 5; static const float G = 9.8;");
+    check("void f() final { } class A final : B { };", "void f() final { } class A final : B { };");
+    check("class A {\n  int x;\n}\nA a;", "class A {\n  int x;\n};\nA a;");
+    check("class A { void f() { } }", "class A { void f() { } };");
+    check("struct A { int x; } a;\nenum E { X, Y } // e\nint z;", "struct A { int x; } a;\nenum E { X, Y }; // e\nint z;");
+    check("struct P make() {\n  return P();\n}\nvoid g() {\n}\n", "struct P make() {\n  return P();\n}\nvoid g() {\n}\n");
+    check("template<class T> T twice(T v) {\n  return v;\n}\nint q;", "template<class T> T twice(T v) {\n  return v;\n}\nint q;");
+    check("void s() {\n  struct L { int a; };\n}\nint q;", "void s() {\n  struct L { int a; };\n}\nint q;");
+    check("class B : public A {\n}\n;", "class B : public A {\n}\n;");
+    check("key == '\u00f1'", "key == u'\u00f1'");
+    check("u'\u00f1' 'n'", "u'\u00f1' 'n'");
     System.out.println(fails == 0 ? "all ok" : fails + " failing");
   }
 }
