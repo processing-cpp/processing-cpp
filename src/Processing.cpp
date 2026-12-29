@@ -145,6 +145,97 @@ static int lpMsaaSamples(bool on, int level) { return (!on || level <= 1) ? 0 : 
 #define GL_QUADS GL_TRIANGLES
 #undef GL_QUAD_STRIP
 #define GL_QUAD_STRIP GL_TRIANGLE_STRIP
+// Emscripten's OpenGL has lights but no glColorMaterial: lit shapes took a fixed gray material
+// instead of the fill color. This follows OpenGL's rule, that while GL_COLOR_MATERIAL is on the
+// material takes the current color, and adds the material calls that abort or are missing there.
+namespace webgl {
+static bool  matOn = false;
+static GLenum matMode = GL_AMBIENT_AND_DIFFUSE;
+static GLfloat cur[4] = {1, 1, 1, 1}, spec[4] = {0, 0, 0, 1}, emis[4] = {0, 0, 0, 1}, shin = 0;
+static void material(GLenum what, const GLfloat* v) {
+    if (what == GL_AMBIENT || what == GL_AMBIENT_AND_DIFFUSE) ::glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, v);
+    if (what == GL_DIFFUSE || what == GL_AMBIENT_AND_DIFFUSE) ::glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, v);
+    if (what == GL_SPECULAR) { for (int i = 0; i < 4; i++) spec[i] = v[i]; ::glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, v); }
+    if (what == GL_SHININESS) { shin = v[0]; ::glMaterialfv(GL_FRONT_AND_BACK, GL_SHININESS, v); }
+    if (what == GL_EMISSION) {
+        for (int i = 0; i < 4; i++) emis[i] = v[i];
+        EM_ASM({ GLEmulation.materialEmission.set([$0, $1, $2, 1]); }, v[0], v[1], v[2]);
+    }
+}
+static void track() {
+    if (!matOn) return;
+    material(GL_DIFFUSE, cur);
+    const GLfloat amb[4] = {cur[0], cur[1], cur[2], -1};  // -1: each vertex's own color, see shaders()
+    if (matMode == GL_AMBIENT_AND_DIFFUSE) material(GL_AMBIENT, amb);
+}
+static void color4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a) {
+    ::glColor4f(r, g, b, a);
+    cur[0] = r; cur[1] = g; cur[2] = b; cur[3] = a;
+    track();
+}
+static void colorMaterial(GLenum, GLenum mode) { matMode = mode; track(); }
+static void enable(GLenum cap)  { if (cap == GL_COLOR_MATERIAL) { matOn = true; track(); } else ::glEnable(cap); }
+static void disable(GLenum cap) { if (cap == GL_COLOR_MATERIAL) matOn = false; else ::glDisable(cap); }
+static GLboolean isEnabled(GLenum cap) { return cap == GL_COLOR_MATERIAL ? (GLboolean)matOn : ::glIsEnabled(cap); }
+// Falloff travels in the lights' unused fourth numbers. There are no spot cones: a spot light
+// shines like a point light.
+static GLfloat rgb[8][3][4], fall[8][3];
+static void sendLight(int i, int k) {
+    static const GLenum what[3] = {GL_AMBIENT, GL_DIFFUSE, GL_SPECULAR};
+    rgb[i][k][3] = fall[i][k];
+    ::glLightfv(GL_LIGHT0 + i, what[k], rgb[i][k]);
+}
+static void lightfv(GLenum lt, GLenum what, const GLfloat* v) {
+    int i = lt - GL_LIGHT0, k = what == GL_AMBIENT ? 0 : what == GL_DIFFUSE ? 1 : 2;
+    if (what == GL_POSITION) ::glLightfv(lt, what, v);
+    if (what == GL_SPOT_DIRECTION || what == GL_POSITION) return;
+    for (int c = 0; c < 3; c++) rgb[i][k][c] = v[c];
+    sendLight(i, k);
+}
+static void lightf(GLenum lt, GLenum what, GLfloat v) {
+    int k = what == GL_CONSTANT_ATTENUATION ? 0 : what == GL_LINEAR_ATTENUATION ? 1 : what == GL_QUADRATIC_ATTENUATION ? 2 : -1;
+    if (k < 0) return;
+    fall[lt - GL_LIGHT0][k] = v;
+    sendLight(lt - GL_LIGHT0, k);
+}
+// Emscripten writes the lighting shader itself. This corrects it on the way to the browser:
+// lights with a place shine from there instead of from one direction, falloff works, and a
+// lit shape can have a different fill at each vertex. Text it doesn't find stays as it is.
+// (No backslashes in the patterns: EM_ASM drops them.)
+static void shaders() {
+    EM_ASM({
+        var send = GLctx.shaderSource;
+        GLctx.shaderSource = function(shader, text) {
+            if (text.indexOf('u_materialDiffuse') > 0 && text.indexOf('v_color = a_color;') > 0) {
+                var main = text.indexOf('void main()');
+                var body = text.slice(main);
+                body = body.replace(/normalize[(]u_lightPosition([0-7])[)][.]xyz;/g,
+                    'u_lightPosition$1.xyz - ecPosition.xyz * u_lightPosition$1.w; float far$1 = length(lightDirection); lightDirection /= far$1;' +
+                    ' float fall$1 = u_lightPosition$1.w == 0.0 ? 1.0 : 1.0 / max(u_lightAmbient$1.w + far$1 * (u_lightDiffuse$1.w + far$1 * u_lightSpecular$1.w), 0.0001);');
+                body = body.replace(/(vec3 (?:ambient|diffuse|specular) = [^;]*u_light(?:Ambient|Diffuse|Specular)([0-7])[.]xyz)/g, '$1 * fall$2');
+                body = body.split('u_materialDiffuse').join('a_color');
+                body = body.split('u_materialAmbient.xyz').join('(u_materialAmbient.w < 0.0 ? a_color : u_materialAmbient).xyz');
+                text = text.slice(0, main) + body;
+            }
+            return send.call(GLctx, shader, text);
+        };
+    });
+}
+static void getMaterial(GLenum what, GLfloat* v) {
+    if (what == GL_SHININESS) { v[0] = shin; return; }
+    for (int i = 0; i < 4; i++) v[i] = what == GL_EMISSION ? emis[i] : spec[i];
+}
+}
+#define glColor4f webgl::color4f
+#define glColorMaterial webgl::colorMaterial
+#define glEnable webgl::enable
+#define glDisable webgl::disable
+#define glIsEnabled webgl::isEnabled
+#define glMaterialfv(face, what, v) webgl::material(what, v)
+#define glMaterialf(face, what, v) do { GLfloat v_ = (v); webgl::material(what, &v_); } while (0)
+#define glLightfv webgl::lightfv
+#define glLightf webgl::lightf
+#define glGetMaterialfv(face, what, v) webgl::getMaterial(what, v)
 #endif
 
 #include <csignal>
@@ -619,6 +710,11 @@ static void glApplyBlend(int mode) {
         default:       glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); break;
     }
 }
+// Like Java, the material's ambient color is the fill color, until the sketch calls ambient()
+static bool g_ambientSet = false;
+static void glFillIsMaterial() {
+    glColorMaterial(GL_FRONT_AND_BACK, g_ambientSet ? GL_DIFFUSE : GL_AMBIENT_AND_DIFFUSE);
+}
 void PApplet::applyFill() {
     glColor4f(fillR, fillG, fillB, fillA);
     // Always enable blend -- shapes with alpha need it, opaque shapes don't hurt
@@ -642,10 +738,11 @@ void PApplet::applyStroke() {
 void PApplet::restoreLighting() {
     if (lightsEnabled) {
         glEnable(GL_LIGHTING);
-        glEnable(GL_COLOR_MATERIAL);
-        glColorMaterial(GL_FRONT_AND_BACK, GL_DIFFUSE);
-        // Reapply fill colour so the next lit shape uses the right material
+        // The fill colour goes back first: turning GL_COLOR_MATERIAL on copies the current
+        // colour, and with the stroke's still there every later shape lost its ambient light
         glColor4f(fillR, fillG, fillB, fillA);
+        glFillIsMaterial();
+        glEnable(GL_COLOR_MATERIAL);
     }
 }
 void PApplet::initPersistFBO(){
@@ -3480,7 +3577,7 @@ void PApplet::lights() {
     glEnable(GL_LIGHTING);
     glEnable(GL_COLOR_MATERIAL);
     // GL_COLOR_MATERIAL drives AMBIENT_AND_DIFFUSE from fill color
-    glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+    glFillIsMaterial();
 
     lightsEnabled = true;
     lightIndex    = 0;
@@ -3566,7 +3663,7 @@ void PApplet::ambientLight(float r, float g, float b, float x, float y, float z)
 
     glEnable(GL_LIGHTING);
     glEnable(GL_COLOR_MATERIAL);
-    glColorMaterial(GL_FRONT_AND_BACK, GL_DIFFUSE);
+    glFillIsMaterial();
     glEnable(lt);
     glLightfv(lt, GL_AMBIENT,  col);
     glLightfv(lt, GL_DIFFUSE,  zero);
@@ -3594,7 +3691,7 @@ void PApplet::directionalLight(float r, float g, float b, float nx, float ny, fl
 
     glEnable(GL_LIGHTING);
     glDisable(GL_COLOR_MATERIAL);
-    glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+    glFillIsMaterial();
     glEnable(GL_COLOR_MATERIAL);
     // No global ambient for directionalLight alone (matches Java Processing)
     GLfloat gAmb[] = { 0.0f, 0.0f, 0.0f, 1.0f };
@@ -3632,7 +3729,7 @@ void PApplet::pointLight(float r, float g, float b, float x, float y, float z) {
 
     glEnable(GL_LIGHTING);
     glEnable(GL_COLOR_MATERIAL);
-    glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+    glFillIsMaterial();
     glEnable(lt);
     glLightfv(lt, GL_AMBIENT,  zero);
     glLightfv(lt, GL_DIFFUSE,  col);
@@ -3667,7 +3764,7 @@ void PApplet::spotLight(float r, float g, float b,
 
     glEnable(GL_LIGHTING);
     glDisable(GL_COLOR_MATERIAL);
-    glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+    glFillIsMaterial();
     glEnable(GL_COLOR_MATERIAL);
     lightsEnabled = true;
 
@@ -3745,9 +3842,9 @@ void PApplet::ambient(float r, float g, float b) {
     if (_backend) { g_lpMatAmb[0] = lc(r); g_lpMatAmb[1] = lc(g); g_lpMatAmb[2] = lc(b); g_lpMatAmbSet = true; lpLitRefresh(); return; }
 #endif
     GLfloat col[] = { lc(r), lc(g), lc(b), 1.0f };
-#ifndef __EMSCRIPTEN__
+    g_ambientSet = true;
+    glFillIsMaterial();
     glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, col);
-#endif
 }
 void PApplet::ambient(color c) {
     unsigned int v = c.value;
@@ -3762,9 +3859,7 @@ void PApplet::emissive(float r, float g, float b) {
     if (_backend) { g_lpMatEmis[0] = lc(r); g_lpMatEmis[1] = lc(g); g_lpMatEmis[2] = lc(b); lpLitRefresh(); return; }
 #endif
     GLfloat col[] = { lc(r), lc(g), lc(b), 1.0f };
-#ifndef __EMSCRIPTEN__
     glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, col);
-#endif
 }
 void PApplet::emissive(color c) {
     unsigned int v = c.value;
@@ -3779,9 +3874,7 @@ void PApplet::specular(float r, float g, float b) {
     if (_backend) { g_lpMatSpec[0] = lc(r); g_lpMatSpec[1] = lc(g); g_lpMatSpec[2] = lc(b); lpLitRefresh(); return; }
 #endif
     GLfloat col[] = { lc(r), lc(g), lc(b), 1.0f };
-#ifndef __EMSCRIPTEN__
     glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, col);
-#endif
 }
 void PApplet::specular(color c) {
     unsigned int v = c.value;
@@ -3795,9 +3888,7 @@ void PApplet::shininess(float s) {
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
     if (_backend) { g_lpMatShin = s; lpLitRefresh(); return; }
 #endif
-#ifndef __EMSCRIPTEN__
     glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, s);
-#endif
 }
 
 // =============================================================================
@@ -6060,6 +6151,9 @@ void PApplet::run(){
                 glLightfv(GL_LIGHT0+_li, GL_DIFFUSE,  black);
                 glLightfv(GL_LIGHT0+_li, GL_AMBIENT,  black);
                 glLightfv(GL_LIGHT0+_li, GL_SPECULAR, black);
+                glLightf(GL_LIGHT0+_li, GL_CONSTANT_ATTENUATION,  1.f);
+                glLightf(GL_LIGHT0+_li, GL_LINEAR_ATTENUATION,    0.f);
+                glLightf(GL_LIGHT0+_li, GL_QUADRATIC_ATTENUATION, 0.f);
             }
             glDisable(GL_LIGHTING);
             glDisable(GL_COLOR_MATERIAL);
@@ -6073,26 +6167,15 @@ void PApplet::run(){
             // Reset material to neutral so non-lit objects look correct
             GLfloat matWhite[] = { 0.8f, 0.8f, 0.8f, 1.0f };
             GLfloat matBlack[] = { 0.0f, 0.0f, 0.0f, 1.0f };
-#ifndef __EMSCRIPTEN__
+            g_ambientSet = false;
             glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT,  matBlack);
-#endif
-#ifndef __EMSCRIPTEN__
             glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE,  matWhite);
-#endif
-#ifndef __EMSCRIPTEN__
             glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, matBlack);
-#endif
-#ifndef __EMSCRIPTEN__
             glMaterialf (GL_FRONT_AND_BACK, GL_SHININESS, 0.0f);
-#endif
             // Reset specular material to none
             GLfloat noSpec[] = {0,0,0,1};
-#ifndef __EMSCRIPTEN__
             glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, noSpec);
-#endif
-#ifndef __EMSCRIPTEN__
             glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, noSpec);
-#endif
 
             // Draw guard: handle different sketch types
             if (!looping && _staticSketchSetup) {
@@ -6174,6 +6257,7 @@ void PApplet::run(){
     if(gWindow){glfwDestroyWindow(gWindow);gWindow=nullptr;}
     glfwTerminate();
 #else
+    webgl::shaders();
     emscripten_set_main_loop_arg([](void* arg){
         auto* p = static_cast<PApplet*>(arg);
         // The browser calls this on every refresh of the screen, which can be 120 or
@@ -6207,6 +6291,22 @@ void PApplet::run(){
             glDisable(GL_LIGHTING);
             glDisable(GL_COLOR_MATERIAL);
             p->lightsEnabled=false; p->lightIndex=0;
+            p->pendingSpecR=p->pendingSpecG=p->pendingSpecB=0;
+            // lights and materials start over each frame, as on the desktop
+            {
+                const GLfloat black[]={0,0,0,1}, gray[]={0.8f,0.8f,0.8f,1};
+                for(int _li=0;_li<8;_li++) {
+                    for(GLenum k:{GL_DIFFUSE,GL_AMBIENT,GL_SPECULAR}) glLightfv(GL_LIGHT0+_li,k,black);
+                    glLightf(GL_LIGHT0+_li,GL_CONSTANT_ATTENUATION,1); glLightf(GL_LIGHT0+_li,GL_LINEAR_ATTENUATION,0); glLightf(GL_LIGHT0+_li,GL_QUADRATIC_ATTENUATION,0);
+                }
+                glLightModelfv(GL_LIGHT_MODEL_AMBIENT,black);
+                g_ambientSet=false;
+                glMaterialfv(GL_FRONT_AND_BACK,GL_AMBIENT,black);
+                glMaterialfv(GL_FRONT_AND_BACK,GL_DIFFUSE,gray);
+                glMaterialfv(GL_FRONT_AND_BACK,GL_SPECULAR,black);
+                glMaterialf(GL_FRONT_AND_BACK,GL_SHININESS,0.0f);
+                glMaterialfv(GL_FRONT_AND_BACK,GL_EMISSION,black);
+            }
             p->_backgroundCalledThisFrame=false;
             ++p->frameCount; { /* cppmode-measured-fps */ static auto _cppT = std::chrono::steady_clock::now(); auto _cppN = std::chrono::steady_clock::now(); double _cppD = std::chrono::duration<double>(_cppN - _cppT).count(); _cppT = _cppN; if (p->frameCount > 1 && _cppD > 0) { float _cppR = (float)(1.0 / _cppD); p->_frameRate = p->frameCount == 2 ? _cppR : p->_frameRate * 0.9f + _cppR * 0.1f; } };
             p->draw();
@@ -7163,12 +7263,10 @@ static CppMat cppGetMat() {
         return m;
     }
 #endif
-#ifndef __EMSCRIPTEN__
     float f[4];
     glGetMaterialfv(GL_FRONT, GL_SPECULAR, f); for (int i = 0; i < 3; i++) m.spec[i] = f[i];
     glGetMaterialfv(GL_FRONT, GL_SHININESS, f); m.shin = f[0];
     glGetMaterialfv(GL_FRONT, GL_EMISSION, f); for (int i = 0; i < 3; i++) m.emis[i] = f[i];
-#endif
     return m;
 }
 static void cppSetMat(const CppMat& m) {
@@ -7180,12 +7278,10 @@ static void cppSetMat(const CppMat& m) {
         return;
     }
 #endif
-#ifndef __EMSCRIPTEN__
     float s4[4] = {m.spec[0], m.spec[1], m.spec[2], 1}, e4[4] = {m.emis[0], m.emis[1], m.emis[2], 1};
     glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, s4);
     glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, m.shin);
     glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, e4);
-#endif
 }
 struct CppPShapeMat {
     CppMat saved;
