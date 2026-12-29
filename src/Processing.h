@@ -1042,6 +1042,7 @@ public:
     void perspective();
     void perspective(float fov, float aspect, float zNear, float zFar);
     void ortho();
+    void ortho(float l, float r, float b, float t) { ortho(l, r, b, t, 0.0f, height * 8.6602540f); }  // far: ten times the camera's distance
     void ortho(float l, float r, float b, float t, float n, float f);
     void bezier(float x1,float y1,float cx1,float cy1,float cx2,float cy2,float x2,float y2);
     void curve(float x0,float y0,float x1,float y1,float x2,float y2,float x3,float y3);
@@ -5248,6 +5249,7 @@ struct PApplet {
     void perspective();
     void perspective(float fov, float aspect, float zNear, float zFar);
     void ortho();
+    void ortho(float l, float r, float b, float t) { ortho(l, r, b, t, 0.0f, height * 8.6602540f); }  // far: ten times the camera's distance
     void ortho(float l, float r, float b, float t, float n, float f);
     void frustum(float l, float r, float b, float t, float n, float f);
     void printCamera();

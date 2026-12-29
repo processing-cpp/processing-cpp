@@ -108,7 +108,7 @@ template<class... A> inline uint64_t processing_vertex(A&&...) { return 0; }
 namespace Processing { static bool lpLitOn();
                        static void lpLitForgetSent();
                        static void lpLitSolid(bool);
-                       static bool lpSeeThrough(); static bool lpLitSeeThrough(); static void lpClipChanged();
+                       static bool lpSeeThrough(); static bool lpLitSeeThrough(); static void lpClipChanged(); static void lpStrokeBox(float, float, float); static void lpStrokeSphere(float, int, int);
                        static void lpSeeThroughBox(float, float, float); static void lpSeeThroughSphere(float, int, int);
                        static void lpLitFillChanged(float, float, float, float);
                        static void lpSetEye(float, float, float); }
@@ -118,6 +118,8 @@ using Processing::lpLitForgetSent;
 using Processing::lpLitSolid;
 using Processing::lpSeeThrough;
 using Processing::lpClipChanged;
+using Processing::lpStrokeBox;
+using Processing::lpStrokeSphere;
 using Processing::lpLitSeeThrough;
 using Processing::lpSeeThroughBox;
 using Processing::lpSeeThroughSphere;
@@ -1886,7 +1888,7 @@ void main(){
 
 void PApplet::box(float s){if(_backend){box(s,s,s);return;}box(s,s,s);}
 void PApplet::box(float bw,float bh,float bd){
-    if(_backend){if(lpSeeThrough()){lpSeeThroughBox(bw,bh,bd);return;}lpLitSolid(true);_backend->box(bw,bh,bd);lpLitSolid(false);return;}
+    if(_backend){if(lpSeeThrough())lpSeeThroughBox(bw,bh,bd);else if(doFill){lpLitSolid(true);_backend->box(bw,bh,bd);lpLitSolid(false);}lpStrokeBox(bw,bh,bd);return;}
     {
         GLint curFbo=0; glGetIntegerv(GL_FRAMEBUFFER_BINDING,&curFbo);
         GLboolean depthOn = glIsEnabled(GL_DEPTH_TEST);
@@ -1948,7 +1950,7 @@ void PApplet::box(float bw,float bh,float bd){
     }
 }
 void PApplet::sphere(float r){
-    if(_backend){if(lpSeeThrough()){lpSeeThroughSphere(r,::std::max(sphereRes,3),::std::max(sphereRes,2));return;}lpLitSolid(true);_backend->sphere(r);lpLitSolid(false);return;}
+    if(_backend){if(lpSeeThrough())lpSeeThroughSphere(r,::std::max(sphereRes,3),::std::max(sphereRes,2));else if(doFill){lpLitSolid(true);_backend->sphere(r);lpLitSolid(false);}lpStrokeSphere(r,::std::max(sphereRes,3),::std::max(sphereRes,2));return;}
     int stacks=sphereRes, slices=sphereRes;
     if(doFill){
         // Use Phong (per-pixel) shading when lighting is on for smooth highlights
@@ -2316,6 +2318,8 @@ static void lpPushV(LpShapeVert q) {
 }
 // cppmode-texsmooth: texture() state for the shape being built
 static uint64_t g_lpTexImg = 0;
+static ::std::map<::std::pair<uint64_t, bool>, uint64_t> g_lpTexMats;  // for an image, opaque or see-through
+static ::std::map<uint64_t, uint8_t> g_lpTexWrap;  // how each image repeats now
 static float    g_lpTexW = 1, g_lpTexH = 1;
 static bool     g_lpTexAlpha = false;
 static bool lpEnsureImage(ProcessingBackend* be, PImage* img);
@@ -2337,8 +2341,7 @@ static void lpFrameGeosFree() {
 // data per vertex: normal (3), color (4), uv (2, only when hasUV), position (3)
 static uint64_t lpGeoCached(const ::std::vector<float>& d, bool hasUV, const ::std::vector<uint32_t>* idx = nullptr) {
     uint64_t h = 1469598103934665603ull ^ (hasUV ? 0x9e3779b97f4a7c15ull : 0) ^ (idx ? idx->size() * 0x100000001ull : 0);
-    const unsigned char* bytes = reinterpret_cast<const unsigned char*>(d.data());
-    for (size_t i = 0; i < d.size() * sizeof(float); i++) { h ^= bytes[i]; h *= 1099511628211ull; }
+    for (float f : d) { uint32_t w; ::std::memcpy(&w, &f, 4); h = (h ^ w) * 1099511628211ull; h ^= h >> 29; }
     auto it = g_lpGeoCache.find(h);
     if (it != g_lpGeoCache.end() && it->second.hasUV == hasUV && it->second.data == d) {
         it->second.lastUsed = g_lpFrameNo;
@@ -2415,10 +2418,12 @@ static void lpShapeDraw3D(uint64_t gid, int kind, float cr, float cg, float cb, 
             float nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
             float len = ::std::sqrt(nx * nx + ny * ny + nz * nz);
             if (len > 0) { nx /= len; ny /= len; nz /= len; } else { nx = 0; ny = 0; nz = 1; }
+            const bool lit = lpLitOn();  // the lights read the fill from the vertices; without them it would count twice
             for (int j : tr) {
                 const auto& q = v[j];
                 if (q.hasN) buf.insert(buf.end(), {q.nx, q.ny, q.nz}); else buf.insert(buf.end(), {nx, ny, nz});
-                buf.insert(buf.end(), {lpSrgbToLinear(q.r), lpSrgbToLinear(q.g), lpSrgbToLinear(q.b), q.a, q.x, q.y, q.z});
+                if (lit) buf.insert(buf.end(), {lpSrgbToLinear(q.r), lpSrgbToLinear(q.g), lpSrgbToLinear(q.b), q.a, q.x, q.y, q.z});
+                else buf.insert(buf.end(), {1, 1, 1, 1, q.x, q.y, q.z});
             }
         }
         uint64_t geo = lpGeoCached(buf, false);
@@ -2486,9 +2491,9 @@ static void lpClipTris(::std::vector<LpShapeVert>& tri);
 // corner, which is where Java's P3D does it too. The material blends linear colors; cutting the
 // triangles up brings that close to Java's screen colors.
 static void lpLitColor(LpShapeVert& q, const float* ambient);
-static void lpDrawTris(uint64_t gid, ::std::vector<LpShapeVert>& tri, uint64_t mat, bool uv, const float* ambient = nullptr) {
+static void lpDrawTris(uint64_t gid, ::std::vector<LpShapeVert>& tri, uint64_t mat, bool uv, const float* ambient = nullptr, bool light = true) {
     if (!mat || tri.size() < 3) return;
-    const bool lit = lpLitOn();
+    const bool lit = light && lpLitOn();
     for (size_t k = 0; k + 2 < tri.size(); k += 3) {
         LpShapeVert *q = &tri[k], &A = q[0], &B = q[1], &C = q[2];
         float ux = B.x - A.x, uy = B.y - A.y, uz = B.z - A.z, wx = C.x - A.x, wy = C.y - A.y, wz = C.z - A.z;
@@ -2523,6 +2528,26 @@ static void lpDrawTris(uint64_t gid, ::std::vector<LpShapeVert>& tri, uint64_t m
     processing_material(gid, mat);
     processing_model(gid, geo);
     processing_reset_material(gid);
+}
+// cppmode-stroke3d: outlines of box(), sphere() and 3D or textured shapes; every two points are a line
+static void lpStrokeLines(const ::std::vector<::std::array<float, 3>>& pts);
+static void lpShapeStroke(int kind, bool close) {
+    ::std::vector<::std::array<float, 3>> l;
+    const auto& v = g_lpShape;
+    auto add = [&](int a, int b) { l.push_back({v[a].x, v[a].y, v[a].z}); l.push_back({v[b].x, v[b].y, v[b].z}); };
+    const int n = (int)v.size();
+    if (kind == LINES)               for (int i = 0; i + 1 < n; i += 2) add(i, i + 1);
+    else if (kind == TRIANGLES)      for (int i = 0; i + 2 < n; i += 3) { add(i, i + 1); add(i + 1, i + 2); add(i + 2, i); }
+    else if (kind == TRIANGLE_STRIP) for (int i = 0; i + 1 < n; i++) { add(i, i + 1); if (i + 2 < n) add(i, i + 2); }
+    else if (kind == TRIANGLE_FAN)   for (int i = 1; i < n; i++) { add(0, i); if (i + 1 < n) add(i, i + 1); }
+    else if (kind == QUADS)          for (int i = 0; i + 3 < n; i += 4) for (int j = 0; j < 4; j++) add(i + j, i + (j + 1) % 4);
+    else if (kind == QUAD_STRIP)     for (int i = 0; i + 1 < n; i += 2) { add(i, i + 1); if (i + 3 < n) { add(i, i + 2); add(i + 1, i + 3); } }
+    else for (int i = 0, first = 0; i < n; i++) {  // the outline, and its contours, which always close
+        const bool last = i + 1 == n || v[i + 1].ring != v[i].ring;
+        if (!last) add(i, i + 1);
+        else { if ((close || v[i].ring) && i > first + 1) add(i, first); first = i + 1; }
+    }
+    lpStrokeLines(l);
 }
 static uint64_t lpLitBlendMat();
 static void lpFillNow(uint64_t gid, float r, float g, float b, float a) {
@@ -2651,9 +2676,17 @@ static void lpShapeDrawTex(uint64_t gid, int kind, bool doTint, float tr, float 
     }
     if (t.empty()) return;
     if (!doTint) { tr = tg = tb = ta = 1.0f; }
-    static ::std::map<::std::pair<uint64_t, bool>, uint64_t> mats;
     const bool seeThrough = g_lpTexAlpha || ta < 1.0f;
-    uint64_t& mat = mats[{g_lpTexImg, seeThrough}];
+    // cppmode-texwrap: textureWrap() as it is when the shape is drawn. A material keeps the way its texture
+    // was when it was made, so a change needs new ones
+    const uint8_t w = PApplet::g_papplet && PApplet::g_papplet->textureWrapVal == REPEAT ? 1 : 0;
+    auto was = g_lpTexWrap.find(g_lpTexImg);
+    if (was == g_lpTexWrap.end() || was->second != w) {
+        processing_image_set_sampler(g_lpTexImg, 0, w, w);
+        for (auto m = g_lpTexMats.begin(); m != g_lpTexMats.end(); ) { if (m->first.first == g_lpTexImg) m = g_lpTexMats.erase(m); else ++m; }
+        g_lpTexWrap[g_lpTexImg] = w;
+    }
+    uint64_t& mat = g_lpTexMats[{g_lpTexImg, seeThrough}];
     if (!mat) {
         mat = processing_material_create_pbr();
         if (!mat) return;
@@ -2899,9 +2932,11 @@ void PApplet::endShape(int mode){
         uint64_t gid = _backend->graphics_id();
         if (g_lpTexImg && !g_lpRings && shapeKind != POINTS && shapeKind != LINES)
             lpShapeDrawTex(gid, shapeKind, doTint, tintR, tintG, tintB, tintA);
+        else if (shape3D && shapeKind == LINES) {}  // only its stroke
         else if (lpShapeEndMixed(gid, shapeKind, shape3D, mode == CLOSE)) {}
-        else if (shape3D && !g_lpRings && shapeKind != POINTS && shapeKind != LINES) { if (doFill) lpShapeDraw3D(gid, shapeKind, fillR, fillG, fillB, fillA); }
+        else if (shape3D && !g_lpRings && shapeKind != POINTS) { if (doFill) lpShapeDraw3D(gid, shapeKind, fillR, fillG, fillB, fillA); }
         else { lpShapeOpen(gid); processing_end_shape(gid, mode == CLOSE); }
+        if (shapeKind != POINTS && (shape3D || (g_lpTexImg && !g_lpRings && shapeKind != LINES))) lpShapeStroke(shapeKind, mode == CLOSE);
         g_lpShapeOpen = false; g_lpShape.clear(); inShape = false; return; }
 #endif
     bool cl=(mode==CLOSE);
@@ -3228,14 +3263,14 @@ static float g_lpCam[9];  static bool g_lpCamSet = false;
 static int   g_lpProjKind = 0;  // 0 = Java default, 1 = perspective, 2 = ortho
 static float g_lpProj[6];
 static void cppmodeCamBasis(PApplet* a, float e[3], float x[3], float y[3], float z[3]);
-// libprocessing's ortho() puts what the camera looks at in the top left corner, one unit a pixel,
-// whatever its bounds are. Moving the camera to the left and top bounds puts it where Java does.
+// libprocessing's ortho() puts what the camera looks at in the top left corner, one unit a pixel
+// whatever its bounds are (releases after v0.0.8-fork.2 follow their size). Moving the camera to the left and top bounds puts it where Java does.
 static void lpSendCamera(uint64_t g) {
     const float* v = g_lpCam;
     float s[3] = {0, 0, 0};
     if (g_lpProjKind == 2 && PApplet::g_papplet) {
         float e[3], x[3], y[3], z[3]; cppmodeCamBasis(PApplet::g_papplet, e, x, y, z);
-        for (int i = 0; i < 3; i++) s[i] = x[i] * g_lpProj[0] + y[i] * g_lpProj[2];
+        for (int i = 0; i < 3; i++) s[i] = x[i] * g_lpProj[0] - y[i] * g_lpProj[3];
     }
     processing_camera(g, v[0] + s[0], v[1] + s[1], v[2] + s[2], v[3] + s[0], v[4] + s[1], v[5] + s[2], v[6], v[7], v[8]);
 }
@@ -3280,10 +3315,120 @@ static void lpScreenPoint(PApplet* a, float px, float py, float pz, double o[3])
     float e[3], x[3], y[3], z[3]; cppmodeCamBasis(a, e, x, y, z);
     double c[3] = {0, 0, 0};
     for (int i = 0; i < 3; i++) { const double d = (double)P[i] - e[i]; c[0] += x[i] * d; c[1] += y[i] * d; c[2] -= z[i] * d; }
-    if (g_lpProjKind == 2) { o[0] = c[0] - g_lpProj[0]; o[1] = c[1] - g_lpProj[2]; o[2] = 1; return; }  // see lpSendCamera
+    if (g_lpProjKind == 2) { o[0] = (c[0] - g_lpProj[0]) * a->width / (g_lpProj[1] - g_lpProj[0]); o[1] = (c[1] + g_lpProj[3]) * a->height / (g_lpProj[3] - g_lpProj[2]); o[2] = 1; return; }  // see lpSendCamera
     const double W = a->width, H = a->height;
     const double fov = g_lpProjKind == 1 ? g_lpProj[0] : PI / 3.0, asp = g_lpProjKind == 1 ? g_lpProj[1] : W / H, f = 1 / ::std::tan(fov / 2);
     o[0] = (c[0] * f / asp + c[2]) * W / 2; o[1] = (c[1] * f + c[2]) * H / 2; o[2] = c[2];
+}
+// Lines as Java's P3D draws them: as wide on screen as strokeWeight() wherever they are, never lit,
+// and a little closer to the camera than the faces they outline.
+static void lpStrokeLines(const ::std::vector<::std::array<float, 3>>& pts) {
+    PApplet* a = PApplet::g_papplet;
+    if (!a || !a->_backend || !a->doStroke || a->strokeW <= 0 || a->strokeA <= 0 || pts.size() < 2) return;
+    auto* be = static_cast<LibProcessingBackend*>(a->_backend);
+    const bool flat = !a->defaultP3D || be->_cpp_saved_gid, ortho = !flat && g_lpProjKind == 2;
+    float e[3], x[3], y[3], z[3]; cppmodeCamBasis(a, e, x, y, z);
+    const double W = a->width, H = a->height, half = a->strokeW / 2;
+    double kx = 1, ky = 1;  // units on a pixel, one unit away from the camera (anywhere for ortho() and in 2D)
+    if (ortho) { kx = (g_lpProj[1] - g_lpProj[0]) / W; ky = (g_lpProj[3] - g_lpProj[2]) / H; }
+    else if (!flat) {
+        const double fov = g_lpProjKind == 1 ? g_lpProj[0] : PI / 3.0, t = ::std::tan(fov / 2);
+        kx = 2 * t * (g_lpProjKind == 1 ? g_lpProj[1] : W / H) / W; ky = 2 * t / H;
+    }
+    // straight into a mesh: a sphere has thousands of lines. Only clip() needs the slower way
+    const float col[4] = {lpSrgbToLinear(a->strokeR), lpSrgbToLinear(a->strokeG), lpSrgbToLinear(a->strokeB), a->strokeA};
+    ::std::vector<LpShapeVert> tri;
+    ::std::vector<float> buf;
+    ::std::vector<uint32_t> idx;
+    if (!g_lpClipOn) { buf.reserve(pts.size() * 20); idx.reserve(pts.size() * 3); }
+    for (size_t i = 0; i + 1 < pts.size(); i += 2) {
+        double c[2][3];  // from the camera: right, down, away
+        for (int k = 0; k < 2; k++) {
+            float P[3]; be->model_point(pts[i + k][0], pts[i + k][1], pts[i + k][2], 1, P);
+            if (flat) { for (int j = 0; j < 3; j++) c[k][j] = P[j]; continue; }
+            for (int j = 0; j < 3; j++) c[k][j] = 0;
+            for (int j = 0; j < 3; j++) { const double d = (double)P[j] - e[j]; c[k][0] += x[j] * d; c[k][1] += y[j] * d; c[k][2] -= z[j] * d; }
+            for (int j = ortho ? 2 : 0; j < 3; j++) c[k][j] *= 0.99;
+        }
+        if (!flat && !ortho) {  // only the part in front of the camera
+            const double n = 1.0;
+            if (c[0][2] < n && c[1][2] < n) continue;
+            for (int k = 0; k < 2; k++) if (c[k][2] < n) { const double t = (n - c[k][2]) / (c[1 - k][2] - c[k][2]); for (int j = 0; j < 3; j++) c[k][j] += (c[1 - k][j] - c[k][j]) * t; }
+        }
+        const double d0 = flat || ortho ? 1 : c[0][2], d1 = flat || ortho ? 1 : c[1][2];
+        double tx = c[1][0] / (d1 * kx) - c[0][0] / (d0 * kx), ty = c[1][1] / (d1 * ky) - c[0][1] / (d0 * ky);
+        const double len = ::std::sqrt(tx * tx + ty * ty);
+        if (!(len > 1e-6)) continue;
+        tx /= len; ty /= len;
+        auto put = [&](int k, double side) {
+            const double d = k ? d1 : d0, cx = c[k][0] - ty * side * half * kx * d, cy = c[k][1] + tx * side * half * ky * d, cz = c[k][2];
+            LpShapeVert q{0, 0, 0, a->strokeR, a->strokeG, a->strokeB, a->strokeA};
+            if (flat) { q.x = (float)cx; q.y = (float)cy; q.z = (float)cz; }
+            else { q.x = (float)(e[0] + x[0] * cx + y[0] * cy - z[0] * cz); q.y = (float)(e[1] + x[1] * cx + y[1] * cy - z[1] * cz); q.z = (float)(e[2] + x[2] * cx + y[2] * cy - z[2] * cz); }
+            if (g_lpClipOn) { tri.push_back(q); return; }
+            const float f[10] = {0, 0, 1, col[0], col[1], col[2], col[3], q.x, q.y, q.z};
+            buf.insert(buf.end(), f, f + 10); };
+        put(0, 1); put(0, -1); put(1, -1);
+        if (g_lpClipOn) { put(0, 1); put(1, -1); put(1, 1); continue; }
+        put(1, 1);
+        const uint32_t n = (uint32_t)(buf.size() / 10) - 4;
+        for (uint32_t k : {0, 1, 2, 0, 2, 3}) idx.push_back(n + k);
+    }
+    const uint64_t gid = be->graphics_id();
+    be->push_matrix(); be->reset_matrix();
+    const uint64_t mat = a->strokeA < 1.0f || (a->doFill && a->fillA < 1.0f) ? lpSeeThroughMat() : lpOwnColorMat();
+    if (g_lpClipOn) lpDrawTris(gid, tri, mat, false, nullptr, false);
+    else if (uint64_t geo = mat && !idx.empty() ? lpGeoCached(buf, false, &idx) : 0) {
+        processing_material(gid, mat);
+        processing_model(gid, geo);
+        processing_reset_material(gid);
+    }
+    be->pop_matrix();
+    lpLitForgetSent();
+    lpLitFillChanged(a->fillR, a->fillG, a->fillB, a->fillA);
+}
+static void lpStrokeBox(float w, float h, float d) {
+    ::std::vector<::std::array<float, 3>> l;
+    for (int i = 0; i < 8; i++) for (int b = 1; b < 8; b *= 2) if (!(i & b)) for (int k : {i, i | b})
+        l.push_back({(k & 1 ? w : -w) / 2, (k & 2 ? h : -h) / 2, (k & 4 ? d : -d) / 2});
+    lpStrokeLines(l);
+}
+static void lpStrokeSphere(float r, int u, int v) {
+    PApplet* a = PApplet::g_papplet;
+    if (!a || !a->doStroke || !(r > 0)) return;
+    ::std::vector<::std::array<float, 3>> l;
+    // lines on the far side of a filled sphere can't be seen: leave them out
+    double eye[3] = {0, 0, 0}, far = 0;
+    auto* be = static_cast<LibProcessingBackend*>(a->_backend);
+    bool cull = a->doFill && a->fillA >= 1.0f && a->defaultP3D && !be->_cpp_saved_gid && g_lpProjKind != 2 && !g_lpDepthOff;
+    if (cull) {  // the camera, in the sphere's own coordinates
+        float m[3][3], o[3], e[3], x[3], y[3], z[3];
+        be->model_point(1, 0, 0, 0, m[0]); be->model_point(0, 1, 0, 0, m[1]); be->model_point(0, 0, 1, 0, m[2]); be->model_point(0, 0, 0, 1, o);
+        cppmodeCamBasis(a, e, x, y, z);
+        const double d[3] = {(double)e[0] - o[0], (double)e[1] - o[1], (double)e[2] - o[2]};
+        double det = 0;
+        for (int k = 0; k < 3; k++) {
+            const float *p = m[(k + 1) % 3], *q = m[(k + 2) % 3];
+            const double c[3] = {(double)p[1] * q[2] - (double)p[2] * q[1], (double)p[2] * q[0] - (double)p[0] * q[2], (double)p[0] * q[1] - (double)p[1] * q[0]};
+            if (!k) det = m[0][0] * c[0] + m[0][1] * c[1] + m[0][2] * c[2];
+            eye[k] = d[0] * c[0] + d[1] * c[1] + d[2] * c[2];
+        }
+        if (det == 0) cull = false;
+        else { for (double& k : eye) k /= det; far = (double)r * r - 0.2 * r * ::std::sqrt(eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]); }
+        if (eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2] <= (double)r * r) cull = false;  // from the inside
+    }
+    auto at = [&](int i, int j) { const float s = PI * i / v, t = TWO_PI * (j % u) / u;
+        l.push_back({r * ::std::sin(s) * ::std::cos(t), r * ::std::cos(s), r * ::std::sin(s) * ::std::sin(t)});
+        if (cull && l.size() % 2 == 0) {
+            auto seen = [&](const ::std::array<float, 3>& p) { return p[0] * eye[0] + p[1] * eye[1] + p[2] * eye[2] > far; };
+            if (!seen(l[l.size() - 1]) && !seen(l[l.size() - 2])) l.resize(l.size() - 2);
+        } };
+    for (int i = 1; i <= v; i++) for (int j = 0; j < u; j++) {  // the sides of its triangles, as in Java
+        at(i - 1, j); at(i, j);
+        if (i < v) { at(i, j); at(i, j + 1); }
+        if (i > 1 && i < v) { at(i - 1, j + 1); at(i, j); }
+    }
+    lpStrokeLines(l);
 }
 static void lpClipTris(::std::vector<LpShapeVert>& tri) {
     PApplet* a = PApplet::g_papplet;
@@ -4010,6 +4155,8 @@ static void lpLitForgetSent() {}
 static void lpLitSolid(bool) {}
 static bool lpSeeThrough() { return false; }
 static void lpClipChanged() {}
+static void lpStrokeBox(float, float, float) {}
+static void lpStrokeSphere(float, int, int) {}
 static bool lpLitSeeThrough() { return false; }
 static void lpSeeThroughBox(float, float, float) {}
 static void lpSeeThroughSphere(float, int, int) {}
@@ -8151,7 +8298,7 @@ void PApplet::textureMode(int mode){ textureModeVal=mode; }
 void PApplet::textureWrap(int mode){
     textureWrapVal=mode;
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
-    if(_backend){ uint8_t w = mode == REPEAT ? 1 : 0; if (g_lpTexImg) processing_image_set_sampler(g_lpTexImg, 0, w, w); return; }
+    if(_backend) return;
 #endif
     GLint wrap=mode==REPEAT?GL_REPEAT:GL_CLAMP_TO_EDGE;
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,wrap);
@@ -8165,10 +8312,7 @@ void PApplet::texture(PImage& img){
         g_lpTexImg = img.lp_image_id;
         g_lpTexW = img.width > 0 ? (float)img.width : 1.0f;
         g_lpTexH = img.height > 0 ? (float)img.height : 1.0f;
-        if (fresh) {
-            uint8_t w = textureWrapVal == REPEAT ? 1 : 0;
-            processing_image_set_sampler(g_lpTexImg, 0, w, w);
-        }
+        if (fresh) g_lpTexWrap.erase(g_lpTexImg);  // cppmode-texwrap
         static ::std::map<uint64_t, bool> alphaOf;
         auto it = alphaOf.find(g_lpTexImg);
         if (it == alphaOf.end()) {
