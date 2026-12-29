@@ -135,7 +135,7 @@ inline float noise(float x)                            { return ::Processing::PA
 inline float noise(float x,float y)                    { return ::Processing::PApplet::g_papplet ? ::Processing::PApplet::g_papplet->noise(x,y) : 0; }
 inline float noise(float x,float y,float z)            { return ::Processing::PApplet::g_papplet ? ::Processing::PApplet::g_papplet->noise(x,y,z) : 0; }
 inline void noiseSeed(int s)                           { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->noiseSeed(s); }
-inline void noiseDetail(int o,float f=0.5f)            { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->noiseDetail(o,f); }
+inline void noiseDetail(int o,float f=0)            { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->noiseDetail(o,f); }
 inline color makeColor(float a,float b,float c,float d=255){ return ::Processing::PApplet::g_papplet ? ::Processing::PApplet::g_papplet->makeColor(a,b,c,d) : colorVal(0,0,0,255); }
 inline void stroke(float g,float a)                    { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->stroke(g,a); }
 inline void fill(float g,float a)                      { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->fill(g,a); }
@@ -143,6 +143,11 @@ inline void tint(float g,float a)                      { if(::Processing::PApple
 inline void background(color c)                        { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->background(c); }
 inline void fill(color c)                              { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->fill(c); }
 inline void stroke(color c)                            { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->stroke(c); }
+inline void tint(color c)                              { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->tint(c); }
+inline void fill(color c,float a)                      { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->fill(c,a); }
+inline void stroke(color c,float a)                    { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->stroke(c,a); }
+inline void background(color c,float a)                { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->background(c,a); }
+inline void tint(color c,float a)                      { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->tint(c,a); }
 inline void rect(float x,float y,float w,float h,float r){ if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->rect(x,y,w,h,r); }
 inline void square(float x,float y,float s)            { if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->square(x,y,s); }
 inline void bezier(float x1,float y1,float cx1,float cy1,float cx2,float cy2,float x2,float y2){ if(::Processing::PApplet::g_papplet) ::Processing::PApplet::g_papplet->bezier(x1,y1,cx1,cy1,cx2,cy2,x2,y2); }
@@ -220,7 +225,12 @@ struct _P_frameCount { operator int() const { return PApplet::g_papplet ? (int)P
 #ifndef CPPMODE_NO_PROXY_frameCount
 inline _P_frameCount frameCount;
 #endif
-struct _P_key { operator char() const { return PApplet::g_papplet ? (char)PApplet::g_papplet->key : 0; } };
+struct _P_key {
+    operator char16_t() const { return PApplet::g_papplet ? PApplet::g_papplet->key : 0; }   // 16 bits: CODED is 0xFFFF
+    friend ::std::ostream& operator<<(::std::ostream& o, const _P_key& k) { return o << cppmodeCharText(k); }
+    friend ::std::string operator+(const ::std::string& s, const _P_key& k) { return s + cppmodeCharText(k); }
+    friend ::std::string operator+(const _P_key& k, const ::std::string& s) { return cppmodeCharText(k) + s; }
+};
 #ifndef CPPMODE_NO_PROXY_key
 inline _P_key key;
 #endif
@@ -236,10 +246,12 @@ struct _P_mousePressed { operator bool() const { return PApplet::g_papplet ? (bo
 #ifndef CPPMODE_NO_PROXY_mousePressed
 inline _P_mousePressed mousePressed;
 #endif
+inline _P_mousePressed _mousePressed;   // the name used before C++ Mode 1.0
 struct _P_keyPressed { operator bool() const { return PApplet::g_papplet ? (bool)PApplet::g_papplet->_keyPressed : false; } };
 #ifndef CPPMODE_NO_PROXY_keyPressed
 inline _P_keyPressed keyPressed;
 #endif
+inline _P_keyPressed _keyPressed;   // the name used before C++ Mode 1.0
 struct _P_mouseDX { operator float() const { return PApplet::g_papplet ? (float)PApplet::g_papplet->mouseDX : 0.f; } };
 #ifndef CPPMODE_NO_PROXY_mouseDX
 inline _P_mouseDX mouseDX;
@@ -248,3 +260,32 @@ struct _P_mouseDY { operator float() const { return PApplet::g_papplet ? (float)
 #ifndef CPPMODE_NO_PROXY_mouseDY
 inline _P_mouseDY mouseDY;
 #endif
+
+// Every way to call these that the sketch itself has, in classes too. The ones above win
+// where they fit exactly.
+#define CPPMODE_FORWARD(name) \
+    template<typename... A> inline auto name(A&&... a) -> decltype(PApplet::g_papplet->name(::std::forward<A>(a)...)) { \
+        return PApplet::g_papplet->name(::std::forward<A>(a)...); }
+CPPMODE_FORWARD(scale) CPPMODE_FORWARD(rotate) CPPMODE_FORWARD(applyMatrix) CPPMODE_FORWARD(printMatrix)
+CPPMODE_FORWARD(rect) CPPMODE_FORWARD(quad) CPPMODE_FORWARD(text) CPPMODE_FORWARD(bezier) CPPMODE_FORWARD(curve)
+CPPMODE_FORWARD(bezierVertex) CPPMODE_FORWARD(quadraticVertex) CPPMODE_FORWARD(curveVertex) CPPMODE_FORWARD(vertex)
+CPPMODE_FORWARD(point) CPPMODE_FORWARD(beginContour) CPPMODE_FORWARD(endContour) CPPMODE_FORWARD(bezierPoint)
+CPPMODE_FORWARD(bezierTangent) CPPMODE_FORWARD(curvePoint) CPPMODE_FORWARD(curveTangent) CPPMODE_FORWARD(bezierDetail)
+CPPMODE_FORWARD(curveDetail) CPPMODE_FORWARD(curveTightness) CPPMODE_FORWARD(camera) CPPMODE_FORWARD(beginCamera)
+CPPMODE_FORWARD(endCamera) CPPMODE_FORWARD(perspective) CPPMODE_FORWARD(ortho) CPPMODE_FORWARD(frustum)
+CPPMODE_FORWARD(printCamera) CPPMODE_FORWARD(printProjection) CPPMODE_FORWARD(ambientLight) CPPMODE_FORWARD(specular)
+CPPMODE_FORWARD(emissive) CPPMODE_FORWARD(ambient) CPPMODE_FORWARD(strokeCap) CPPMODE_FORWARD(strokeJoin)
+CPPMODE_FORWARD(noTint) CPPMODE_FORWARD(colorMode) CPPMODE_FORWARD(blendMode) CPPMODE_FORWARD(rectMode)
+CPPMODE_FORWARD(ellipseMode) CPPMODE_FORWARD(imageMode) CPPMODE_FORWARD(shapeMode) CPPMODE_FORWARD(image)
+CPPMODE_FORWARD(texture) CPPMODE_FORWARD(textFont) CPPMODE_FORWARD(createFont) CPPMODE_FORWARD(textAscent)
+CPPMODE_FORWARD(textDescent) CPPMODE_FORWARD(textMode) CPPMODE_FORWARD(loadShape) CPPMODE_FORWARD(createShape)
+CPPMODE_FORWARD(shape) CPPMODE_FORWARD(loadShader) CPPMODE_FORWARD(shader) CPPMODE_FORWARD(resetShader)
+CPPMODE_FORWARD(filter) CPPMODE_FORWARD(smooth) CPPMODE_FORWARD(noSmooth) CPPMODE_FORWARD(hint)
+CPPMODE_FORWARD(cursor) CPPMODE_FORWARD(noCursor) CPPMODE_FORWARD(get) CPPMODE_FORWARD(set) CPPMODE_FORWARD(copy)
+CPPMODE_FORWARD(blend) CPPMODE_FORWARD(createGraphics) CPPMODE_FORWARD(loadImage) CPPMODE_FORWARD(requestImage)
+CPPMODE_FORWARD(screenX) CPPMODE_FORWARD(screenY) CPPMODE_FORWARD(screenZ) CPPMODE_FORWARD(modelX)
+CPPMODE_FORWARD(modelY) CPPMODE_FORWARD(modelZ) CPPMODE_FORWARD(loadJSONObject) CPPMODE_FORWARD(loadJSONArray)
+CPPMODE_FORWARD(saveJSONObject) CPPMODE_FORWARD(saveJSONArray) CPPMODE_FORWARD(loadTable) CPPMODE_FORWARD(saveTable)
+CPPMODE_FORWARD(loadXML) CPPMODE_FORWARD(saveXML) CPPMODE_FORWARD(createReader) CPPMODE_FORWARD(createWriter)
+CPPMODE_FORWARD(selectInput) CPPMODE_FORWARD(selectOutput) CPPMODE_FORWARD(selectFolder) CPPMODE_FORWARD(randomSeed)
+#undef CPPMODE_FORWARD

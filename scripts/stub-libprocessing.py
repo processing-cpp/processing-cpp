@@ -4,7 +4,9 @@
 Finds every processing_xxx( call in src/Processing.cpp and writes an empty
 stand-in for each one into a marked block, used only when
 CPPMODE_BACKEND_LIBPROCESSING is not defined (the calls sit behind
-if (_backend), so they never run in the OpenGL build). Run before building;
+if (_backend), so they never run in the OpenGL build). For the libprocessing build
+it writes a macro for each call into LibProcessingBackend.h that counts it, which is
+how get() knows that something was drawn. Run before building;
 build-cache.py does it automatically."""
 import pathlib, re
 p = pathlib.Path(__file__).resolve().parent.parent / "src" / "Processing.cpp"
@@ -21,3 +23,14 @@ if anchor not in s:
 s = s.replace(anchor, anchor + block, 1)
 p.write_text(s)
 print(f"stub-libprocessing: {len(used)} stand-ins for the OpenGL build")
+
+lp = p.with_name("LibProcessingBackend.h")
+b = lp.read_text()
+BEGIN, END = "// BEGIN CPPMODE COUNTED CALLS (generated)\n", "// END CPPMODE COUNTED CALLS\n"
+code = b[b.index(END):]
+READS = {"processing_graphics_readback", "processing_check_error"}
+calls = sorted(set(re.findall(r"\b(processing_[a-z0-9_]+)\s*\(", code + s)) - READS)
+b = b[:b.index(BEGIN)] + BEGIN + "".join(
+    f"#define {n}(...) (++lpCalls, {n}(__VA_ARGS__))\n" for n in calls) + code
+lp.write_text(b)
+print(f"stub-libprocessing: {len(calls)} counted calls for the libprocessing build")

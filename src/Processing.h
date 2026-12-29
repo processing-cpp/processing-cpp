@@ -846,6 +846,17 @@ public:
 // =============================================================================
 
 struct color;  // forward declaration -- full definition follows PApplet
+template<class T> struct _colorFor { using type = color; };   // lets templates name color before it is defined (clang)
+// In Java a color is an int, and fill(int) tells the two apart: a number with
+// something in its top byte (#FF8800, 0xFF336699, int c = color(...)) is a
+// color, any other number is a gray value.
+template<class T>
+constexpr bool _isPackedColor(T v) {
+    if constexpr (::std::is_same_v<T, color>) return true;
+    else if constexpr (::std::is_integral_v<T> && sizeof(T) >= 4)
+        return ((unsigned int)v & 0xFF000000u) != 0;
+    else { (void)v; return false; }
+}
 
 class PGraphics;
 // cppmode-pg-offscreen: libprocessing renderer hooks (return false in the OpenGL build)
@@ -1084,6 +1095,21 @@ public:
     void stroke(color c);
     void fill(color c);
     void background(color c);
+    void tint(color c);
+    void stroke(color c, float a);
+    void fill(color c, float a);
+    void background(color c, float a);
+    void tint(color c, float a);
+    void background(float gray, float a);
+    void tint(float r, float g, float b);
+    // whole numbers: a color or a gray value (see _isPackedColor)
+#define CPPMODE_INT_COLOR(FN) \
+    template<class A, ::std::enable_if_t<::std::is_integral_v<A>, int> = 0> \
+    void FN(A v) { if (_isPackedColor(v)) FN(typename _colorFor<A>::type((unsigned int)v)); else FN((float)v); } \
+    template<class A, class B, ::std::enable_if_t<::std::is_integral_v<A> && ::std::is_arithmetic_v<B>, int> = 0> \
+    void FN(A v, B a) { if (_isPackedColor(v)) FN(typename _colorFor<A>::type((unsigned int)v), (float)a); else FN((float)v, (float)a); }
+    CPPMODE_INT_COLOR(fill) CPPMODE_INT_COLOR(stroke) CPPMODE_INT_COLOR(background) CPPMODE_INT_COLOR(tint)
+#undef CPPMODE_INT_COLOR
     color get(int x, int y);
     void set(int x, int y, color c);
     PImage* get(int x, int y, int w, int h);  // cppmode-pgpixels: this buffer's pixels, not the main canvas
@@ -1625,6 +1651,14 @@ inline ::std::string cppmodeJavaFloat(double v, bool isFloat) {
     if (m.find('.') == ::std::string::npos) m += ".0";
     return m + "E" + ::std::to_string(ex);
 }
+// key is a 16-bit character like Java's char; text is UTF-8
+inline ::std::string cppmodeCharText(char16_t v) {
+    unsigned u = v; ::std::string s;
+    if (u < 0x80) s += (char)u;
+    else if (u < 0x800) { s += (char)(0xC0 | u >> 6); s += (char)(0x80 | (u & 63)); }
+    else { s += (char)(0xE0 | u >> 12); s += (char)(0x80 | (u >> 6 & 63)); s += (char)(0x80 | (u & 63)); }
+    return s;
+}
 template<typename T> struct cppmodeIsVector : ::std::false_type {};
 template<typename T, typename A> struct cppmodeIsVector<::std::vector<T, A>> : ::std::true_type {};
 template<typename T> inline void cppmodeWrite(::std::ostream& o, const T& v);
@@ -1633,7 +1667,8 @@ template<typename T> inline void cppmodeWriteArray(::std::ostream& o, const ::st
 }
 template<typename T> inline void cppmodeWrite(::std::ostream& o, const T& v) {
     if constexpr (::std::is_same_v<T, bool>) o << (v ? "true" : "false");
-    else if constexpr (::std::is_same_v<T, char16_t>) o << (char)v;
+    else if constexpr (::std::is_same_v<T, char16_t>) o << cppmodeCharText(v);
+    else if constexpr (::std::is_same_v<T, signed char>) o << (int)v;   // byte
     else if constexpr (::std::is_same_v<T, float>) o << cppmodeJavaFloat(v, true);
     else if constexpr (::std::is_same_v<T, double>) o << cppmodeJavaFloat(v, false);
     else if constexpr (::std::is_same_v<T, color>) o << (int)v.value;
@@ -1680,7 +1715,7 @@ inline ::std::string str(char v)  { return ::std::string(1, v); }
 // printed as text at all (matching real Processing -- see PConstants.
 // CODED's own doc comment, "key will be CODED"), so this just produces
 // SOME single-character output for it rather than special-casing it.
-inline ::std::string str(char16_t v)  { return ::std::string(1, (char)v); }
+inline ::std::string str(char16_t v)  { return cppmodeCharText(v); }
 inline ::std::string str(unsigned int v) { return ::std::to_string(v); }
 using boolean = bool;   // Java type name
 inline ::std::string str(long v) { return ::std::to_string(v); }
@@ -1707,7 +1742,8 @@ CPPMODE_STR_PLUS(unsigned long long, ::std::to_string(v))
 CPPMODE_STR_PLUS(float, cppmodeJavaNum(v, true))
 CPPMODE_STR_PLUS(double, cppmodeJavaNum(v, false))
 CPPMODE_STR_PLUS(bool, ::std::string(v ? "true" : "false"))
-CPPMODE_STR_PLUS(char16_t, ::std::string(1, (char)v))
+CPPMODE_STR_PLUS(char16_t, cppmodeCharText(v))
+CPPMODE_STR_PLUS(signed char, ::std::to_string((int)v))
 #undef CPPMODE_STR_PLUS
 inline ::std::string str(unsigned long v) { return ::std::to_string(v); }
 inline ::std::string str(long long v) { return ::std::to_string(v); }
@@ -1716,17 +1752,7 @@ inline bool        toBoolean(const ::std::string& s)  { return s=="true"||s=="1"
 inline int         toInt(const ::std::string& s)      { return ::std::stoi(s); }
 inline float       toFloat(const ::std::string& s)    { try { return ::std::stof(s); } catch (...) { return 0.0f; } }
 inline char        toChar(int v)                    { return static_cast<char>(v); }
-// randomGaussian -- Box-Muller transform
-inline float randomGaussian() {
-    static bool hasSpare = false;
-    static float spare;
-    if (hasSpare) { hasSpare = false; return spare; }
-    float u, v, s;
-    do { u = (rand()/(float)RAND_MAX)*2.f-1.f; v = (rand()/(float)RAND_MAX)*2.f-1.f; s=u*u+v*v; } while(s>=1.f||s==0.f);
-    float mul = ::std::sqrt(-2.f*::std::log(s)/s);
-    spare = v*mul; hasSpare = true;
-    return u*mul;
-}
+float randomGaussian();   // the sketch's, so randomSeed() counts in classes too
 // cppmode-parity3: parseInt/parseFloat behave like Processing's, not like stoi/stof.
 // parseInt: optional sign and digits, anything after a '.' is dropped ("3.7" -> 3),
 // anything else invalid ("12abc", " 5", "") gives the fallback (0 by default).
@@ -1922,6 +1948,7 @@ inline ::std::vector<::std::string> nfs(const ::std::vector<float>& nums, int le
 inline ::std::string hex(int v)                { ::std::ostringstream ss; ss<<::std::uppercase<<::std::hex<<v; return ss.str(); }
 inline ::std::string hex(int v, int digits)    { ::std::ostringstream ss; ss<<::std::uppercase<<::std::hex<<::std::setw(digits)<<::std::setfill('0')<<v; return ss.str(); }
 inline ::std::string binary(int v)             { ::std::string s; for(int i=31;i>=0;i--) s+=((v>>i)&1)?'1':'0'; return s; }
+inline ::std::string binary(int v, int digits) { ::std::string s = binary(v); if (digits > 32) digits = 32; return digits <= 0 ? s : s.substr((size_t)(32 - digits)); }
 inline int         unhex(const ::std::string& s)   { return ::std::stoi(s,nullptr,16); }
 inline int         unbinary(const ::std::string& s){ return ::std::stoi(s,nullptr,2);  }
 
@@ -2069,18 +2096,26 @@ namespace _api {
     float constrain(float,float,float);
     float lerp(float,float,float);
     void fill(float);
+    void fill(color);
+    void fill(color,float);
     void fill(float,float);
     void fill(float,float,float);
     void fill(float,float,float,float);
     void stroke(float);
+    void stroke(color);
+    void stroke(color,float);
     void stroke(float,float);
     void stroke(float,float,float);
     void stroke(float,float,float,float);
     void background(float);
+    void background(color);
+    void background(color,float);
     void background(float,float);
     void background(float,float,float);
     void background(float,float,float,float);
     void tint(float);
+    void tint(color);
+    void tint(color,float);
     void tint(float,float);
     void tint(float,float,float);
     void tint(float,float,float,float);
@@ -2137,7 +2172,7 @@ namespace _api {
 template<typename A, typename B,
          typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>>>
 inline void fill(A gray, B a)
-    { _api::fill((float)gray,(float)a); }
+    { if (_isPackedColor(gray)) _api::fill(color((unsigned int)gray),(float)a); else _api::fill((float)gray,(float)a); }
 
 template<typename A, typename B, typename C,
          typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>&&::Processing::_is_numeric_v<C>>>
@@ -2152,12 +2187,12 @@ inline void fill(A r, B g, C b, D a)
 template<typename A,
          typename=::std::enable_if_t<::Processing::_is_numeric_v<A>>>
 inline void stroke(A gray)
-    { _api::stroke((float)gray); }
+    { if (_isPackedColor(gray)) _api::stroke(color((unsigned int)gray)); else _api::stroke((float)gray); }
 
 template<typename A, typename B,
          typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>>>
 inline void stroke(A gray, B a)
-    { _api::stroke((float)gray,(float)a); }
+    { if (_isPackedColor(gray)) _api::stroke(color((unsigned int)gray),(float)a); else _api::stroke((float)gray,(float)a); }
 
 template<typename A, typename B, typename C,
          typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>&&::Processing::_is_numeric_v<C>>>
@@ -2177,17 +2212,17 @@ inline void strokeWeight(A w)
 template<typename A,
          typename=::std::enable_if_t<::Processing::_is_numeric_v<A>>>
 inline void fill(A gray)
-    { _api::fill((float)gray); }
+    { if (_isPackedColor(gray)) _api::fill(color((unsigned int)gray)); else _api::fill((float)gray); }
 
 template<typename A,
          typename=::std::enable_if_t<::Processing::_is_numeric_v<A>>>
 inline void background(A gray)
-    { _api::background((float)gray); }
+    { if (_isPackedColor(gray)) _api::background(color((unsigned int)gray)); else _api::background((float)gray); }
 
 template<typename A, typename B,
          typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>>>
 inline void background(A gray, B a)
-    { _api::background((float)gray,(float)a); }
+    { if (_isPackedColor(gray)) _api::background(color((unsigned int)gray),(float)a); else _api::background((float)gray,(float)a); }
 
 template<typename A, typename B, typename C,
          typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>&&::Processing::_is_numeric_v<C>>>
@@ -2205,12 +2240,12 @@ inline void background(A r, B g, C b, D a)
 // above and don't recurse back into the template.
 template<typename A, typename=::std::enable_if_t<::Processing::_is_numeric_v<A>>>
 inline void tint(A gray)
-    { _api::tint((float)gray); }
+    { if (_isPackedColor(gray)) _api::tint(color((unsigned int)gray)); else _api::tint((float)gray); }
 
 template<typename A, typename B,
          typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>>>
 inline void tint(A gray, B a)
-    { _api::tint((float)gray,(float)a); }
+    { if (_isPackedColor(gray)) _api::tint(color((unsigned int)gray),(float)a); else _api::tint((float)gray,(float)a); }
 
 template<typename A, typename B, typename C,
          typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>&&::Processing::_is_numeric_v<C>>>
@@ -3008,6 +3043,13 @@ public:
     static char toLowerCase(char c) { return (char)::std::tolower((unsigned char)c); }
 };
 
+// The element at i, or an error that names both numbers, for the lists below.
+template<typename V> auto& cppmodeAt(V& data, int i) {
+    if (i < 0 || i >= (int)data.size())
+        throw ::std::out_of_range("List index " + ::std::to_string(i) +
+            " out of bounds for length " + ::std::to_string(data.size()));
+    return data[(size_t)i];
+}
 
 class IntList {
 public:
@@ -3019,15 +3061,15 @@ public:
     void add(int v)               { data.push_back(v); }
     // Java: add(index, amount) adds to the value at index (it used to insert); insert() inserts.
     void add(int i, int amount)   { data.at(i) += amount; }
-    void set(int i, int v)        { data[i]=v; }
-    int  get(int i)         const { return data[i]; }
+    void set(int i, int v)        { cppmodeAt(data,i)=v; }
+    int  get(int i)         const { return cppmodeAt(data,i); }
     int  size()             const { return (int)data.size(); }
     bool isEmpty()          const { return data.empty(); }
     void sort()                   { ::std::sort(data.begin(),data.end()); }
     void reverse()                { ::std::reverse(data.begin(),data.end()); }
     bool hasValue(int v)    const { return ::std::find(data.begin(),data.end(),v)!=data.end(); }
     bool contains(int v)    const { return hasValue(v); }
-    void remove(int i)            { data.erase(data.begin()+i); }
+    void remove(int i)            { cppmodeAt(data,i); data.erase(data.begin()+i); }
     void clear()                  { data.clear(); }
     void shuffle() {
         for(int i=(int)data.size()-1;i>0;i--){
@@ -3176,13 +3218,13 @@ public:
     FloatList(::std::initializer_list<float> l) : data(l) {}
     void  append(float v)         { data.push_back(v); }
     void  add(float v)            { data.push_back(v); }
-    void  set(int i, float v)     { data[i]=v; }
-    float get(int i)        const { return data[i]; }
+    void  set(int i, float v)     { cppmodeAt(data,i)=v; }
+    float get(int i)        const { return cppmodeAt(data,i); }
     int   size()            const { return (int)data.size(); }
     bool  isEmpty()         const { return data.empty(); }
     void  sort()                  { ::std::sort(data.begin(),data.end()); }
     void  reverse()               { ::std::reverse(data.begin(),data.end()); }
-    void  remove(int i)           { data.erase(data.begin()+i); }
+    void  remove(int i)           { cppmodeAt(data,i); data.erase(data.begin()+i); }
     void  clear()                 { data.clear(); }
     void  shuffle() {
         for(int i=(int)data.size()-1;i>0;i--){
@@ -3307,13 +3349,13 @@ public:
     StringList() = default;
     StringList(::std::initializer_list<::std::string> l) : data(l) {}
     void        append(const ::std::string& v)    { data.push_back(v); }
-    void        set(int i, const ::std::string& v){ data[i]=v; }
-    ::std::string get(int i)            const     { return data[i]; }
+    void        set(int i, const ::std::string& v){ cppmodeAt(data,i)=v; }
+    ::std::string get(int i)            const     { return cppmodeAt(data,i); }
     int         size()                const     { return (int)data.size(); }
     void        sort()                          { ::std::sort(data.begin(),data.end()); }
     void        reverse()                       { ::std::reverse(data.begin(),data.end()); }
     bool        hasValue(const ::std::string& v) const { return ::std::find(data.begin(),data.end(),v)!=data.end(); }
-    void        remove(int i)                   { data.erase(data.begin()+i); }
+    void        remove(int i)                   { cppmodeAt(data,i); data.erase(data.begin()+i); }
     void        clear()                         { data.clear(); }
     // Bounds-checked access -- see IntList::operator[] for rationale.
     ::std::string& operator[](int i) {
@@ -3617,9 +3659,11 @@ Array<T> subset(const Array<T>& arr, int start, int count) {
 }
 
 class Integer; class Float; class Double; class Long; class Byte; class Character;
+using byte = signed char;   // Java's byte, -128 to 127; without this the name means std::byte
 template<typename T>
 struct IsJavaValueType : ::std::integral_constant<bool,
     ::std::is_arithmetic<T>::value ||      // int, float, double, bool, char, etc.
+    ::std::is_pointer<T>::value ||         // ArrayList<Ball*> holds the pointers themselves
     ::std::is_same<T, ::std::string>::value ||
     ::std::is_same<T, String>::value ||
     // BUG FIX: the new Integer/Float/Double/Long/Byte/Character wrapper
@@ -3652,12 +3696,12 @@ public:
     ArrayList(::std::initializer_list<T> l) : data(l) {}
     void  add(const T& v)           { data.push_back(v); }
     void  add(int i, const T& v)    { data.insert(data.begin()+i, v); }
-    void  set(int i, const T& v)    { data[i]=v; }
-    T     get(int i)            const{ return data[i]; }
+    void  set(int i, const T& v)    { cppmodeAt(data,i)=v; }
+    T     get(int i)            const{ return cppmodeAt(data,i); }
     int   size()                const{ return (int)data.size(); }
     bool  isEmpty()              const{ return data.empty(); }
     bool  contains(const T& v)  const{ return ::std::find(data.begin(),data.end(),v)!=data.end(); }
-    void  remove(int i)              { data.erase(data.begin()+i); }
+    void  remove(int i)              { cppmodeAt(data,i); data.erase(data.begin()+i); }
     void  clear()                    { data.clear(); }
     // Bounds-checked access -- see IntList::operator[] for rationale.
     T&    operator[](int i) {
@@ -3733,12 +3777,12 @@ public:
     void  add(T  v)                  { data.push_back(new T(::std::move(v))); }  // accept by value, heap-allocate
     void  add(int i, T* v)            { data.insert(data.begin()+i, v); }
     void  add(int i, T  v)            { data.insert(data.begin()+i, new T(::std::move(v))); }
-    void  set(int i, T* v)            { data[i]=v; }
-    T*    get(int i)             const{ return data[i]; }
+    void  set(int i, T* v)            { cppmodeAt(data,i)=v; }
+    T*    get(int i)             const{ return cppmodeAt(data,i); }
     int   size()                 const{ return (int)data.size(); }
     bool  isEmpty()               const{ return data.empty(); }
     bool  contains(T* v)         const{ return ::std::find(data.begin(),data.end(),v)!=data.end(); }
-    void  remove(int i)               { data.erase(data.begin()+i); }
+    void  remove(int i)               { cppmodeAt(data,i); data.erase(data.begin()+i); }
     void  clear()                     { data.clear(); }
     // Bounds-checked access -- see IntList::operator[] for rationale.
     T*&   operator[](int i) {
@@ -4331,24 +4375,59 @@ class IndexOutOfBoundsException: public Exception { using Exception::Exception; 
 class UnsupportedOperationException: public Exception { using Exception::Exception; };
 class ArithmeticException      : public Exception { using Exception::Exception; };
 
-// Java Random class
+// Java's Random: the same seed gives the same numbers as in Java
 class Random {
-    ::std::mt19937 rng;
-public:
-    Random() : rng(::std::random_device{}()) {}
-    explicit Random(long seed) : rng((unsigned)seed) {}
-    float nextFloat()  { return ::std::uniform_real_distribution<float>(0,1)(rng); }
-    double nextDouble(){ return ::std::uniform_real_distribution<double>(0,1)(rng); }
-    int  nextInt()     { return (int)rng(); }
-    int  nextInt(int n){ return ::std::uniform_int_distribution<int>(0,n-1)(rng); }
-    long nextLong()    { return (long)rng(); }
-    bool nextBoolean() { return rng()&1; }
-    float nextGaussian() {
-        float u=nextFloat()*2-1, v=nextFloat()*2-1, s=u*u+v*v;
-        if(s>=1||s==0) return nextGaussian();
-        float m=::std::sqrt(-2*::std::log(s)/s); return u*m;
+    ::std::uint64_t state = 0;
+    double spare = 0;
+    bool   hasSpare = false;
+    ::std::uint32_t next(int bits) {
+        state = (state * 0x5DEECE66DULL + 0xBULL) & ((1ULL << 48) - 1);
+        return (::std::uint32_t)(state >> (48 - bits));
     }
-    void setSeed(long seed) { rng.seed((unsigned)seed); }
+public:
+    Random() {   // different on every run, and for every Random
+        static ::std::uint64_t count = 0;
+        ::std::uint64_t now = (::std::uint64_t)::std::chrono::system_clock::now().time_since_epoch().count();
+        setSeed((long long)((now + ++count * 0x9E3779B97F4A7C15ULL) ^ ((::std::uint64_t)::std::random_device{}() << 16)));
+    }
+    explicit Random(long long seed) { setSeed(seed); }
+    void setSeed(long long seed) {
+        state = ((::std::uint64_t)seed ^ 0x5DEECE66DULL) & ((1ULL << 48) - 1);
+        hasSpare = false;
+    }
+    float  nextFloat()   { return next(24) / (float)(1 << 24); }
+    double nextDouble()  {
+        ::std::uint64_t high = (::std::uint64_t)next(26) << 27;
+        return (double)(high + next(27)) / (double)(1ULL << 53);
+    }
+    int  nextInt()       { return (int)next(32); }
+    int  nextInt(int n)  {
+        if (n <= 0) return 0;
+        int r = (int)next(31);
+        if ((n & (n - 1)) == 0) return (int)(((long long)n * r) >> 31);
+        // Leave out the last numbers, which would make the first results more likely
+        for (int u = r; (long long)u - (r = u % n) + (n - 1) > 0x7FFFFFFFLL; ) u = (int)next(31);
+        return r;
+    }
+    int  nextInt(int low, int high) { return low < high ? low + nextInt(high - low) : low; }
+    long long nextLong() {
+        ::std::uint64_t high = (::std::uint64_t)next(32) << 32;
+        return (long long)(high + (::std::uint64_t)(long long)(int)next(32));
+    }
+    bool nextBoolean()   { return next(1) != 0; }
+    double nextGaussian() {
+        if (hasSpare) { hasSpare = false; return spare; }
+        double u, v, q;
+        do {
+            u = 2 * nextDouble() - 1;
+            v = 2 * nextDouble() - 1;
+            q = u * u + v * v;
+        } while (q >= 1 || q == 0);
+        double m = ::std::sqrt(-2 * ::std::log(q) / q);
+        spare = v * m;
+        hasSpare = true;
+        return u * m;
+    }
 };
 
 // Java StringBuilder
@@ -4572,25 +4651,28 @@ inline void vertex(A x,B y,C u,D v2){ _api::vertex((float)x,(float)y,(float)u,(f
 // text() position
 template<typename A,typename B,
     typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>>>
-inline void text(const ::std::string& s,A x,B y){ text(s,(float)x,(float)y); }
+inline void text(const ::std::string& s,A x,B y){ _api::text(s,(float)x,(float)y); }
 template<typename A,typename B,
     typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>>>
-inline void text(const char* s,A x,B y){ text(::std::string(s),(float)x,(float)y); }
+inline void text(const char* s,A x,B y){ _api::text(::std::string(s),(float)x,(float)y); }
 
 // text with bounding box -- mixed arithmetic types
 template<typename A,typename B,typename C,typename D,
     typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>&&::Processing::_is_numeric_v<C>&&::Processing::_is_numeric_v<D>>>
-inline void text(const ::std::string& s,A x,B y,C w,D h2){ text(s,(float)x,(float)y,(float)w,(float)h2); }
+inline void text(const ::std::string& s,A x,B y,C w,D h2){ _api::text(s,(float)x,(float)y,(float)w,(float)h2); }
 template<typename A,typename B,typename C,typename D,
     typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>&&::Processing::_is_numeric_v<C>&&::Processing::_is_numeric_v<D>>>
-inline void text(const char* s,A x,B y,C w,D h2){ text(::std::string(s),(float)x,(float)y,(float)w,(float)h2); }template<typename V,typename A,typename B,
+inline void text(const char* s,A x,B y,C w,D h2){ _api::text(::std::string(s),(float)x,(float)y,(float)w,(float)h2); }template<typename V,typename A,typename B,
     typename=::std::enable_if_t<::std::is_arithmetic_v<V>&&::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>>>
-inline void text(V val,A x,B y){ text((float)val,(float)x,(float)y); }
+inline void text(V val,A x,B y){
+    if constexpr (::std::is_integral_v<V> && !::std::is_same_v<V, bool>) _api::text(::std::to_string(val),(float)x,(float)y);  // all the digits
+    else _api::text((float)val,(float)x,(float)y);
+}
 // char overload -- display as character not number
 template<typename A,typename B>
-inline void text(char c,A x,B y){ text(::std::string(1,c),(float)x,(float)y); }
+inline void text(char c,A x,B y){ _api::text(::std::string(1,c),(float)x,(float)y); }
 template<typename A,typename B,typename C,typename D>
-inline void text(char c,A x,B y,C w,D h2){ text(::std::string(1,c),(float)x,(float)y,(float)w,(float)h2); }
+inline void text(char c,A x,B y,C w,D h2){ _api::text(::std::string(1,c),(float)x,(float)y,(float)w,(float)h2); }
 
 // map() -- extremely common source of ambiguity
 template<typename V,typename A,typename B,typename C,typename D,
@@ -4619,24 +4701,8 @@ template<typename A,typename B,typename C,typename D,
                                ::std::is_arithmetic_v<E>&&::std::is_arithmetic_v<F>&&
                                ::std::is_arithmetic_v<G>&&::std::is_arithmetic_v<H>>>
 inline void bezier(A x1,B y1,C cx1,D cy1,E cx2,F cy2,G x2,H y2){
-    bezier((float)x1,(float)y1,(float)cx1,(float)cy1,
+    _api::bezier((float)x1,(float)y1,(float)cx1,(float)cy1,
            (float)cx2,(float)cy2,(float)x2,(float)y2);
-}
-
-// bezierPoint / bezierTangent / curvePoint / curveTangent -- mixed types
-template<typename A,typename B,typename C,typename D,typename T,
-    typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>&&
-                               ::Processing::_is_numeric_v<C>&&::Processing::_is_numeric_v<D>&&
-                               ::Processing::_is_numeric_v<T>>>
-inline float bezierPoint(A a,B b,C c,D d,T t){
-    return bezierPoint((float)a,(float)b,(float)c,(float)d,(float)t);
-}
-template<typename A,typename B,typename C,typename D,typename T,
-    typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>&&
-                               ::Processing::_is_numeric_v<C>&&::Processing::_is_numeric_v<D>&&
-                               ::Processing::_is_numeric_v<T>>>
-inline float bezierTangent(A a,B b,C c,D d,T t){
-    return bezierTangent((float)a,(float)b,(float)c,(float)d,(float)t);
 }
 
 // curve() -- 8 params
@@ -4647,7 +4713,7 @@ template<typename A,typename B,typename C,typename D,
                                ::std::is_arithmetic_v<E>&&::std::is_arithmetic_v<F>&&
                                ::std::is_arithmetic_v<G>&&::std::is_arithmetic_v<H>>>
 inline void curve(A x0,B y0,C x1,D y1,E x2,F y2,G x3,H y3){
-    curve((float)x0,(float)y0,(float)x1,(float)y1,
+    _api::curve((float)x0,(float)y0,(float)x1,(float)y1,
           (float)x2,(float)y2,(float)x3,(float)y3);
 }
 
@@ -5051,13 +5117,14 @@ struct PApplet {
     void background(float gray, float a=255.f);
     void background(float r, float g, float b, float a=255.f);
     void background(color c);
+    void background(color c, float a);
     void background(const PImage& img);
     void background(const PImage* img) { if(img) background(*img); }
     void background(const PColor& c);
     template<typename A, typename=::std::enable_if_t<::Processing::_is_numeric_v<A>>>
-    void background(A gray) { background((float)gray); }
+    void background(A gray) { if (_isPackedColor(gray)) background(color((unsigned int)gray)); else background((float)gray); }
     template<typename A, typename B, typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>>>
-    void background(A gray, B a) { background((float)gray,(float)a); }
+    void background(A gray, B a) { if (_isPackedColor(gray)) background(color((unsigned int)gray),(float)a); else background((float)gray,(float)a); }
     template<typename A, typename B, typename C, typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>&&::Processing::_is_numeric_v<C>>>
     void background(A r, B g, C b) { background((float)r,(float)g,(float)b); }
     template<typename A, typename B, typename C, typename D, typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>&&::Processing::_is_numeric_v<C>&&::Processing::_is_numeric_v<D>>>
@@ -5076,9 +5143,9 @@ struct PApplet {
     void fill(const PColor& c);
     void noFill();
     template<typename A, typename=::std::enable_if_t<::Processing::_is_numeric_v<A>>>
-    void fill(A gray) { fill((float)gray); }
+    void fill(A gray) { if (_isPackedColor(gray)) fill(color((unsigned int)gray)); else fill((float)gray); }
     template<typename A, typename B, typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>>>
-    void fill(A gray, B a) { fill((float)gray,(float)a); }
+    void fill(A gray, B a) { if (_isPackedColor(gray)) fill(color((unsigned int)gray),(float)a); else fill((float)gray,(float)a); }
     template<typename A, typename B, typename C, typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>&&::Processing::_is_numeric_v<C>>>
     void fill(A r, B g, C b) { fill((float)r,(float)g,(float)b); }
     template<typename A, typename B, typename C, typename D, typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>&&::Processing::_is_numeric_v<C>&&::Processing::_is_numeric_v<D>>>
@@ -5098,9 +5165,9 @@ struct PApplet {
     void strokeCap(int cap);
     void strokeJoin(int join);
     template<typename A, typename=::std::enable_if_t<::Processing::_is_numeric_v<A>>>
-    void stroke(A gray) { stroke((float)gray); }
+    void stroke(A gray) { if (_isPackedColor(gray)) stroke(color((unsigned int)gray)); else stroke((float)gray); }
     template<typename A, typename B, typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>>>
-    void stroke(A gray, B a) { stroke((float)gray,(float)a); }
+    void stroke(A gray, B a) { if (_isPackedColor(gray)) stroke(color((unsigned int)gray),(float)a); else stroke((float)gray,(float)a); }
     template<typename A, typename B, typename C, typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>&&::Processing::_is_numeric_v<C>>>
     void stroke(A r, B g, C b) { stroke((float)r,(float)g,(float)b); }
     template<typename A, typename B, typename C, typename D, typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>&&::Processing::_is_numeric_v<C>&&::Processing::_is_numeric_v<D>>>
@@ -5113,12 +5180,14 @@ struct PApplet {
     void tint(float gray);
     void tint(float r, float g, float b, float a);
     void tint(float r, float g, float b);
+    void tint(color c);
+    void tint(color c, float a);
     void tint(const PColor& c);
     void noTint();
     template<typename A, typename=::std::enable_if_t<::Processing::_is_numeric_v<A>>>
-    void tint(A gray) { tint((float)gray); }
+    void tint(A gray) { if (_isPackedColor(gray)) tint(color((unsigned int)gray)); else tint((float)gray); }
     template<typename A, typename B, typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>>>
-    void tint(A gray, B a) { tint((float)gray,(float)a); }
+    void tint(A gray, B a) { if (_isPackedColor(gray)) tint(color((unsigned int)gray),(float)a); else tint((float)gray,(float)a); }
     template<typename A, typename B, typename C, typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>&&::Processing::_is_numeric_v<C>>>
     void tint(A r, B g, C b) { tint((float)r,(float)g,(float)b); }
     template<typename A, typename B, typename C, typename D, typename=::std::enable_if_t<::Processing::_is_numeric_v<A>&&::Processing::_is_numeric_v<B>&&::Processing::_is_numeric_v<C>&&::Processing::_is_numeric_v<D>>>
@@ -5191,6 +5260,12 @@ struct PApplet {
     void endContour();
     void bezier(float x1,float y1,float cx1,float cy1,float cx2,float cy2,float x2,float y2);
     void curve(float x0,float y0,float x1,float y1,float x2,float y2,float x3,float y3);
+    void bezier(float x1,float y1,float z1,float cx1,float cy1,float cz1,float cx2,float cy2,float cz2,float x2,float y2,float z2) {
+        beginShape(); vertex(x1, y1, z1); bezierVertex(cx1, cy1, cz1, cx2, cy2, cz2, x2, y2, z2); endShape();
+    }
+    void curve(float x0,float y0,float z0,float x1,float y1,float z1,float x2,float y2,float z2,float x3,float y3,float z3) {
+        beginShape(); curveVertex(x0, y0, z0); curveVertex(x1, y1, z1); curveVertex(x2, y2, z2); curveVertex(x3, y3, z3); endShape();
+    }
     float bezierPoint(float a, float b, float c, float d, float t);
     float bezierTangent(float a, float b, float c, float d, float t);
     float curvePoint(float a, float b, float c, float d, float t);
@@ -5215,6 +5290,7 @@ struct PApplet {
     void scale(float sx, float sy);
     void scale(float sx, float sy, float sz);
     void rotate(float angle);
+    void rotate(float angle, float x, float y, float z);   // around the axis (x, y, z)
     void shearX(float angle);
     void shearY(float angle);
     void printMatrix();
@@ -5286,6 +5362,8 @@ struct PApplet {
     void text(char c, float x, float y, float w, float h) { text(::std::string(1,c), x, y, w, h); }
     template<typename X,typename Y,typename=::std::enable_if_t<::std::is_arithmetic_v<X>&&::std::is_arithmetic_v<Y>>>
     void text(char c, X x, Y y) { text(::std::string(1,c),(float)x,(float)y); }
+    template<typename X,typename Y,typename=::std::enable_if_t<::std::is_arithmetic_v<X>&&::std::is_arithmetic_v<Y>>>
+    void text(char16_t c, X x, Y y) { text(cppmodeCharText(c),(float)x,(float)y); }
     void textSize(float size);
     void textAlign(int alignX, int alignY=-1);
     void textLeading(float leading);
@@ -5305,6 +5383,12 @@ struct PApplet {
     void text(int v,X x,Y y){ text(v,(float)x,(float)y); }
     template<typename X,typename Y,typename=::std::enable_if_t<::std::is_arithmetic_v<X>&&::std::is_arithmetic_v<Y>>>
     void text(float v,X x,Y y){ text(v,(float)x,(float)y); }
+    // 5.5 is a double in C++, and was as close to int as to float
+    template<typename X,typename Y,typename=::std::enable_if_t<::std::is_arithmetic_v<X>&&::std::is_arithmetic_v<Y>>>
+    void text(double v,X x,Y y){ text((float)v,(float)x,(float)y); }
+    // text at a depth
+    template<typename V,typename X,typename Y,typename Z,typename=::std::enable_if_t<::std::is_arithmetic_v<X>&&::std::is_arithmetic_v<Y>&&::std::is_arithmetic_v<Z>>>
+    void text(const V& v,X x,Y y,Z z){ pushMatrix(); translate(0, 0, (float)z); text(v,(float)x,(float)y); popMatrix(); }
 
     // ── Image ────────────────────────────────────────────────────────────────
     PImage*    loadImage(const ::std::string& path);
@@ -5353,6 +5437,8 @@ struct PApplet {
     void noClip();
     void blend(int sx, int sy, int sw, int sh, int dx, int dy, int dw, int dh, int mode);
     void copy(int sx, int sy, int sw, int sh, int dx, int dy, int dw, int dh);
+    void copy(PImage* src, int sx, int sy, int sw, int sh, int dx, int dy, int dw, int dh);
+    void set(int x, int y, PImage* img);
 
     // ── Texture ──────────────────────────────────────────────────────────────
     void textureMode(int mode);
@@ -5438,7 +5524,7 @@ struct PApplet {
     float random(float hi);
     float randomGaussian();
     void  noiseSeed(int seed);
-    void  noiseDetail(int octaves, float falloff=0.5f);
+    void  noiseDetail(int octaves, float falloff=0);
     float noise(float x);
     float noise(float x, float y);
     float noise(float x, float y, float z);
@@ -5458,7 +5544,7 @@ struct PApplet {
     static ::std::string str(double v) { return cppmodeJavaFloat(v, false); }
     static ::std::string str(bool v)  { return v?"true":"false"; }
     static ::std::string str(char v)  { return ::std::string(1,v); }
-    static ::std::string str(char16_t v)  { return ::std::string(1,(char)v); }
+    static ::std::string str(char16_t v)  { return cppmodeCharText(v); }
     static ::std::string str(unsigned int v) { return ::std::to_string(v); }
     static ::std::string str(long v) { return ::std::to_string(v); }
     static ::std::string str(unsigned long v) { return ::std::to_string(v); }
@@ -5608,8 +5694,7 @@ struct PApplet {
     float perlinTable[PERLIN_SIZE + 1] = {};
     bool  perlinInit = false;
 
-    ::std::mt19937 _rng{::std::mt19937::default_seed};
-    ::std::uniform_real_distribution<float> _rngDist{0.0f, 1.0f};
+    Random _random;   // for random(); noise() has its own numbers
 
     // Font / text
     float g_textSize = 14.0f;
@@ -5619,12 +5704,13 @@ struct PApplet {
 #if PROCESSING_HAS_STB_TRUETYPE
     struct TTFAtlas {
         GLuint texID = 0;
-        stbtt_bakedchar chars[96];
+        int w = 0, h = 0;
+        ::std::vector<stbtt_bakedchar> chars;   // ASCII first, then the other letters used so far
     };
     struct TTFFont {
         stbtt_fontinfo info;
         ::std::vector<unsigned char> data;
-        ::std::unordered_map<int, TTFAtlas> atlasCache; // keyed by round(pixelSize*2)
+        ::std::unordered_map<::std::string, TTFAtlas> atlasCache; // keyed by font file, size and number of letters
         TTFAtlas* current = nullptr;
         GLuint texID = 0;
         stbtt_bakedchar* chars = nullptr;
@@ -5636,11 +5722,12 @@ struct PApplet {
     float ttfStrWidth(const ::std::string& s);
     void  drawTTFStr(float x, float y, const ::std::string& s);
 #endif
-    ::std::vector<PFont> _fontPool;
+    ::std::deque<PFont> _fontPool;   // not a vector, which would move the fonts the sketch points at
     PFont currentFont;
 
     // FBO persistence
     GLuint persistFBO = 0, persistTex = 0;
+    int    persistW = 0, persistH = 0;
 
     // Phong shader
     GLuint phongProg = 0;
@@ -5677,7 +5764,7 @@ protected:
     void captureStyle(Style& s);
     void restoreStyle(const Style& s);
     void initPhongShader();
-    void initPerlin(unsigned int seed);
+    void initPerlin(Random numbers);
     void bakeAtlas(float pixelSize);
     bool loadTTFFile(const ::std::string& path);
     bool tryLoadTTF(const ::std::string& path, float size);
@@ -5714,6 +5801,14 @@ protected:
 // ── _api:: implementations (after PApplet is complete) ───────────────────────
 namespace _api {
     inline void line(float x1,float y1,float x2,float y2){ if(PApplet::g_papplet) PApplet::g_papplet->line(x1,y1,x2,y2); }
+    inline void fill(color c){ if(PApplet::g_papplet) PApplet::g_papplet->fill(c); }
+    inline void fill(color c,float a){ if(PApplet::g_papplet) PApplet::g_papplet->fill(c,a); }
+    inline void stroke(color c){ if(PApplet::g_papplet) PApplet::g_papplet->stroke(c); }
+    inline void stroke(color c,float a){ if(PApplet::g_papplet) PApplet::g_papplet->stroke(c,a); }
+    inline void background(color c){ if(PApplet::g_papplet) PApplet::g_papplet->background(c); }
+    inline void background(color c,float a){ if(PApplet::g_papplet) PApplet::g_papplet->background(c,a); }
+    inline void tint(color c){ if(PApplet::g_papplet) PApplet::g_papplet->tint(c); }
+    inline void tint(color c,float a){ if(PApplet::g_papplet) PApplet::g_papplet->tint(c,a); }
     inline void line(float x1,float y1,float z1,float x2,float y2,float z2){ if(PApplet::g_papplet) PApplet::g_papplet->line(x1,y1,z1,x2,y2,z2); }
     inline void rect(float x,float y,float w,float h){ if(PApplet::g_papplet) PApplet::g_papplet->rect(x,y,w,h); }
     inline void rect(float x,float y,float w,float h,float r){ if(PApplet::g_papplet) PApplet::g_papplet->rect(x,y,w,h,r); }
@@ -5866,7 +5961,7 @@ inline void PGraphics::beginDraw() {
             glTranslated(-ex, -ey, -ez);
         }
         glEnable(GL_DEPTH_TEST);
-        glDepthFunc(GL_LESS);
+        glDepthFunc(GL_LEQUAL);
     } else {
         glOrtho(0, width, height, 0, -1, 1);
         glMatrixMode(GL_MODELVIEW); glPushMatrix(); glLoadIdentity();

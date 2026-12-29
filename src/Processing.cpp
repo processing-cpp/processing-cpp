@@ -1,3 +1,7 @@
+#include <filesystem>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <mutex>
 #if __has_include("stb_truetype.h")
 #  define PROCESSING_HAS_STB_TRUETYPE 1
@@ -50,6 +54,7 @@ template<class... A> inline uint64_t processing_filter_create(A&&...) { return 0
 template<class... A> inline uint64_t processing_geometry_color(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_geometry_create(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_geometry_destroy(A&&...) { return 0; }
+template<class... A> inline uint64_t processing_geometry_index(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_geometry_normal(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_geometry_uv(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_geometry_vertex(A&&...) { return 0; }
@@ -66,6 +71,7 @@ template<class... A> inline uint64_t processing_material(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_material_create_custom(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_material_create_pbr(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_material_set_alpha_mode(A&&...) { return 0; }
+template<class... A> inline uint64_t processing_material_set_depth_write(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_material_set_double_sided(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_material_set_float4(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_material_set_texture(A&&...) { return 0; }
@@ -77,6 +83,8 @@ template<class... A> inline uint64_t processing_model_y(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_model_z(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_no_clip(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_no_cursor(A&&...) { return 0; }
+template<class... A> inline uint64_t processing_no_fill(A&&...) { return 0; }
+template<class... A> inline uint64_t processing_no_stroke(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_ortho(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_perspective(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_pop_matrix(A&&...) { return 0; }
@@ -98,6 +106,7 @@ template<class... A> inline uint64_t processing_shader_set_int(A&&...) { return 
 template<class... A> inline uint64_t processing_shader_set_vec2(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_shader_set_vec3(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_shader_set_vec4(A&&...) { return 0; }
+template<class... A> inline uint64_t processing_triangle(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_vertex(A&&...) { return 0; }
 #endif
 // END CPPMODE LIBPROCESSING STUBS
@@ -139,6 +148,14 @@ static int lpMsaaSamples(bool on, int level) { return (!on || level <= 1) ? 0 : 
 #    define GLFW_EXPOSE_NATIVE_WAYLAND
 #  endif
 #  include <GLFW/glfw3native.h>
+#  if defined(__linux__)
+// Distributions build GLFW with X11, Wayland or both; a function it lacks is
+// null here instead of a link error (Ubuntu 24.04's GLFW has only X11)
+#    pragma weak glfwGetX11Display
+#    pragma weak glfwGetX11Window
+#    pragma weak glfwGetWaylandDisplay
+#    pragma weak glfwGetWaylandWindow
+#  endif
 #  include "LibProcessingBackend.h"
 #endif
 #ifdef _MSC_VER
@@ -522,29 +539,29 @@ static const int PERLIN_ZWRAPB = 8;
 static const int PERLIN_ZWRAP  = 1 << PERLIN_ZWRAPB;  // 256
 static const int PERLIN_SIZE   = 4095;
 
-void PApplet::initPerlin(unsigned int seed) {
-    // Java Processing seeds with a simple LCG and fills with rand values in [0,1)
-    // It uses its own random to not disturb the sketch's random()
-    uint32_t s = seed;
-    auto jrand = [&]() -> float {
-        s = s * 1664525u + 1013904223u; // LCG like Java's Random
-        return (s >> 8) / (float)(1 << 24);
-    };
+// The same table as Java's, so noiseSeed(n) gives the same shapes as in Java
+void PApplet::initPerlin(Random numbers) {
     for (int i = 0; i < PERLIN_SIZE + 1; i++)
-        perlinTable[i] = jrand();
+        perlinTable[i] = numbers.nextFloat();
     perlinInit = true;
 }
 
-void PApplet::noiseSeed(int s) { initPerlin((unsigned int)s); }
-void PApplet::noiseDetail(int o, float f) { noiseOctaves = o; noiseFalloff = f; }
+void PApplet::noiseSeed(int s) { initPerlin(Random(s)); }
+void PApplet::noiseDetail(int o, float f) { if (o > 0) noiseOctaves = o; if (f > 0) noiseFalloff = f; }
 
 // Cosine interpolation curve -- Java Processing's noise_fsc()
 static inline float noise_fsc(float i) {
-    return 0.5f * (1.0f - ::std::cos(i * PI));
+    // Java looks the cosine up in steps of half a degree
+    static const ::std::vector<float> table = [] {
+        ::std::vector<float> t(720);
+        for (int d = 0; d < 720; d++) t[d] = (float)::std::cos(d * 0.5 * 3.14159265358979323846 / 180);
+        return t;
+    }();
+    return 0.5f * (1.0f - table[(int)(i * 360) % 720]);
 }
 
 float PApplet::noise(float x, float y, float z) {
-    if (!perlinInit) initPerlin(0);  // default seed 0 like Java
+    if (!perlinInit) initPerlin(Random());  // new shapes on every run, like Java
     if (x < 0) x = -x;
     if (y < 0) y = -y;
     if (z < 0) z = -z;
@@ -578,24 +595,22 @@ float PApplet::noise(float x, float y, float z) {
 float PApplet::noise(float x)           { return noise(x, 0.0f, 0.0f); }
 float PApplet::noise(float x, float y)  { return noise(x, y,    0.0f); }
 
-// Seeded random -- Mersenne Twister for reproducibility matching Java Processing
-
-void PApplet::randomSeed(long s) {
-    _rng.seed(static_cast<uint32_t>(s));
-    _rngDist.reset();
+// random() gives new numbers on every run; after randomSeed(n), the same as Java's
+void PApplet::randomSeed(long s) { _random.setSeed(s); }
+float PApplet::random(float hi) {
+    if (hi == 0 || hi != hi) return 0;
+    float value;
+    do value = _random.nextFloat() * hi; while (value == hi);   // rounding can reach it
+    return value;
 }
 float PApplet::random(float lo, float hi) {
-    return lo + _rngDist(_rng) * (hi - lo);
+    if (lo >= hi) return lo;
+    float value;
+    do value = random(hi - lo) + lo; while (value == hi);
+    return value;
 }
-float PApplet::random(float hi) { return random(0.f, hi); }
-
-float PApplet::randomGaussian(){
-    static float spare; static bool has=false;
-    if(has){has=false;return spare;}
-    float u,v,s;
-    do{u=_rngDist(_rng)*2-1;v=_rngDist(_rng)*2-1;s=u*u+v*v;}while(s>=1||s==0);
-    s=::std::sqrt(-2*::std::log(s)/s);spare=v*s;has=true;return u*s;
-}
+float PApplet::randomGaussian() { return (float)_random.nextGaussian(); }
+float randomGaussian() { return PApplet::g_papplet ? PApplet::g_papplet->randomGaussian() : 0; }
 
 // =============================================================================
 // COLOR MODE & HELPERS
@@ -673,8 +688,10 @@ static float _colorMaxA(){
     return PApplet::g_papplet ? PApplet::g_papplet->colorMaxA : 255.f;
 }
 
-color::color(int gray)              { value = _makeColor((float)gray, _colorMaxA()).value; }
-color::color(int gray, int a)       { value = _makeColor((float)gray, (float)a).value; }
+color::color(int gray)              { value = _isPackedColor(gray) ? (unsigned int)gray : _makeColor((float)gray, _colorMaxA()).value; }
+static color cppmodeWithAlpha(color c, float a, float maxA);
+color::color(int gray, int a)       { value = _isPackedColor(gray) ? cppmodeWithAlpha(color((unsigned int)gray), (float)a, _colorMaxA()).value
+                                                                   : _makeColor((float)gray, (float)a).value; }
 color::color(int r, int g, int b)   { value = _makeColor((float)r, (float)g, (float)b, _colorMaxA()).value; }
 color::color(int r, int g, int b, int a) { value = _makeColor((float)r, (float)g, (float)b, (float)a).value; }
 color::color(float gray)            { value = _makeColor(gray, _colorMaxA()).value; }
@@ -765,6 +782,16 @@ static bool g_ambientSet = false;
 static void glFillIsMaterial() {
     glColorMaterial(GL_FRONT_AND_BACK, g_ambientSet ? GL_DIFFUSE : GL_AMBIENT_AND_DIFFUSE);
 }
+// Java draws a later shape over an earlier one at the same depth, and outlines in front of
+// the fill they belong to: lines move a hair towards the viewer.
+static void glLinesInFront(bool on) {
+#ifdef __EMSCRIPTEN__
+    glDepthRangef(0.0f, on ? 0.9995f : 1.0f);
+#else
+    glDepthRange(0.0, on ? 0.9995 : 1.0);
+#endif
+}
+
 // lightFalloff() and the cone go with each light; like Java, falloff is for the lights made after it
 static GLfloat g_falloff[3] = {1, 0, 0};
 static void glLightReach(GLenum lt, GLfloat c, GLfloat l, GLfloat q, GLfloat cutoff = 180, GLfloat conc = 0) {
@@ -816,6 +843,7 @@ struct GlView {
     }
 };
 void PApplet::applyFill() {
+    glLinesInFront(false);
     glColor4f(fillR, fillG, fillB, fillA);
     if (lightsEnabled) {
         const float flat[3] = {0, 0, 1};
@@ -834,6 +862,7 @@ void PApplet::applyStroke() {
         glDisable(GL_LIGHTING);
         glDisable(GL_COLOR_MATERIAL);
     }
+    if (defaultP3D) glLinesInFront(true);
     glColor4f(strokeR, strokeG, strokeB, strokeA);
     glEnable(GL_BLEND);
     glApplyBlend(g_glBlendMode);
@@ -841,6 +870,7 @@ void PApplet::applyStroke() {
 
 // Restore lighting after a stroke draw call.
 void PApplet::restoreLighting() {
+    glLinesInFront(false);
     if (lightsEnabled) {
         glEnable(GL_LIGHTING);
         // The fill colour goes back first: turning GL_COLOR_MATERIAL on copies the current
@@ -863,14 +893,14 @@ void PApplet::initPersistFBO(){
     glBindTexture(GL_TEXTURE_2D,0);
     glBindFramebuffer(GL_FRAMEBUFFER,persistFBO);
     glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,persistTex,0);
+    persistW = fbW; persistH = fbH;
     glBindFramebuffer(GL_FRAMEBUFFER,0);
 }
 
 // Copy current back buffer into persist FBO
 void PApplet::saveToPersist(){
     if(_backend) return;
-    if(_backend) return;
-    if(!persistFBO) initPersistFBO();
+    if(!persistFBO || persistW!=fbW || persistH!=fbH) initPersistFBO();
     // Blit back buffer -> persist FBO
     glBindFramebuffer(GL_READ_FRAMEBUFFER,0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER,persistFBO);
@@ -880,12 +910,16 @@ void PApplet::saveToPersist(){
 
 // Restore persist FBO into back buffer
 void PApplet::restoreFromPersist(){
-    if(_backend) return;
+#ifdef __EMSCRIPTEN__
+    return;  // the canvas keeps its picture by itself
+#endif
     if(_backend) return;
     if(!persistFBO) return;
+    // after a change of size what was drawn stays at the top left (OpenGL counts from the bottom)
+    const int w = ::std::min(persistW,fbW), h = ::std::min(persistH,fbH);
     glBindFramebuffer(GL_READ_FRAMEBUFFER,persistFBO);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER,0);
-    glBlitFramebuffer(0,0,fbW,fbH,0,0,fbW,fbH,GL_COLOR_BUFFER_BIT,GL_NEAREST);
+    glBlitFramebuffer(0,persistH-h,w,persistH,0,fbH-h,w,fbH,GL_COLOR_BUFFER_BIT,GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER,0);
 }
 
@@ -1066,7 +1100,7 @@ void PApplet::size(int w,int h,int renderer){
         {int fw=logicalW,fh=logicalH;if(gWindow)glfwGetFramebufferSize(gWindow,&fw,&fh);if(fw>0)fbW=fw;if(fh>0)fbH=fh;}
         glViewport(0,0,fbW,fbH);
         glEnable(GL_DEPTH_TEST);
-        glDepthFunc(GL_LESS);
+        glDepthFunc(GL_LEQUAL);
         glDisable(GL_CULL_FACE);
         glFrontFace(GL_CW);
             glClearColor(0.8f,0.8f,0.8f,1); // Java Processing default grey (204,204,204)
@@ -1247,7 +1281,7 @@ void PApplet::hint(int which){
         case ENABLE_DEPTH_TEST:  glEnable(GL_DEPTH_TEST);  break;
         case DISABLE_DEPTH_TEST: glDisable(GL_DEPTH_TEST); break;
         case ENABLE_DEPTH_SORT:  glEnable(GL_DEPTH_TEST);glDepthFunc(GL_LEQUAL); break;
-        case DISABLE_DEPTH_SORT: glDepthFunc(GL_LESS); break;
+        case DISABLE_DEPTH_SORT: break;
         default: break;
     }
 }
@@ -1389,6 +1423,8 @@ static color cppmodeWithAlpha(color c, float a, float maxA) {
 }
 void PApplet::fill(color c, float a)   { setFillFromColor(cppmodeWithAlpha(c, a, colorMaxA)); }
 void PApplet::stroke(color c, float a) { setStrokeFromColor(cppmodeWithAlpha(c, a, colorMaxA)); }
+void PApplet::background(color c, float a) { background(cppmodeWithAlpha(c, a, colorMaxA)); }
+void PApplet::tint(color c, float a)   { tint(cppmodeWithAlpha(c, a, colorMaxA)); }
 void PApplet::noFill()                              {doFill=false; if(_backend) _backend->no_fill();}
 void PApplet::stroke(float gray,float a)            {setStrokeFromColor(makeColor(gray,a));}
 void PApplet::stroke(float gray)                    {setStrokeFromColor(makeColor(gray,colorMaxA));}
@@ -1454,20 +1490,6 @@ void PApplet::point(float x, float y, float z) {
 }
 void PApplet::line(float x1, float y1, float x2, float y2) {
     if (_backend) { _backend->line(x1, y1, x2, y2); return; }
-    {
-        GLint mvDepth=0, projDepth=0;
-        glGetIntegerv(GL_MODELVIEW_STACK_DEPTH, &mvDepth);
-        glGetIntegerv(GL_PROJECTION_STACK_DEPTH, &projDepth);
-        double mv[16], proj[16];
-        glGetDoublev(GL_MODELVIEW_MATRIX, mv);
-        glGetDoublev(GL_PROJECTION_MATRIX, proj);
-        GLint vp[4]; glGetIntegerv(GL_VIEWPORT, vp);
-        GLint curFbo=0; glGetIntegerv(GL_FRAMEBUFFER_BINDING, &curFbo);
-        PDEBUG("PApplet::line(%.1f,%.1f,%.1f,%.1f) ENTRY: mvDepth=%d projDepth=%d curFbo=%d viewport=(%d,%d,%d,%d)\n",
-               x1,y1,x2,y2, mvDepth, projDepth, curFbo, vp[0],vp[1],vp[2],vp[3]);
-        PDEBUG("  mv[0]=%.3f mv[5]=%.3f mv[12]=%.3f mv[13]=%.3f\n", mv[0],mv[5],mv[12],mv[13]);
-        PDEBUG("  proj[0]=%.6f proj[5]=%.6f proj[12]=%.6f proj[13]=%.6f\n", proj[0],proj[5],proj[12],proj[13]);
-    }
     if (!doStroke) return;
     applyStroke();
     float w = strokeW;
@@ -1571,7 +1593,20 @@ void PApplet::circle(float cx, float cy, float diameter) { if (_backend && !lpLi
 }
 
 void PApplet::arc(float cx, float cy, float w, float h, float startAngle, float endAngle) {
-    if (_backend) { _backend->arc(cx, cy, w, h, startAngle, endAngle, 0); return; }
+    if (_backend) {
+        // Without a mode the fill is a pie, but only the curve gets a line, as in Java
+        if (doFill) {
+            if (doStroke) _backend->no_stroke();
+            _backend->arc(cx, cy, w, h, startAngle, endAngle, lpArcMode(PIE));
+            if (doStroke) { _backend->stroke(strokeR, strokeG, strokeB, strokeA); _backend->stroke_weight(strokeW); }
+        }
+        if (doStroke) {
+            if (doFill) _backend->no_fill();
+            _backend->arc(cx, cy, w, h, startAngle, endAngle, lpArcMode(OPEN));
+            if (doFill) _backend->fill(fillR, fillG, fillB, fillA);
+        }
+        return;
+    }
     float rx = w, ry = h;
     resolveEllipse(cx, cy, rx, ry);
     drawEllipseGeom(cx, cy, rx, ry, startAngle, endAngle);
@@ -1889,17 +1924,6 @@ void main(){
 void PApplet::box(float s){if(_backend){box(s,s,s);return;}box(s,s,s);}
 void PApplet::box(float bw,float bh,float bd){
     if(_backend){if(lpSeeThrough())lpSeeThroughBox(bw,bh,bd);else if(doFill){lpLitSolid(true);_backend->box(bw,bh,bd);lpLitSolid(false);}lpStrokeBox(bw,bh,bd);return;}
-    {
-        GLint curFbo=0; glGetIntegerv(GL_FRAMEBUFFER_BINDING,&curFbo);
-        GLboolean depthOn = glIsEnabled(GL_DEPTH_TEST);
-        GLint depthFunc=0; glGetIntegerv(GL_DEPTH_FUNC, &depthFunc);
-        GLboolean depthMask; glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
-        GLint vp[4]; glGetIntegerv(GL_VIEWPORT, vp);
-        PDEBUG("PApplet::box(%.1f,%.1f,%.1f) ENTRY: doFill=%d fillR=%.3f fillG=%.3f fillB=%.3f curFbo=%d\n",
-               bw,bh,bd, doFill, fillR, fillG, fillB, curFbo);
-        PDEBUG("  depthTest=%d depthFunc=0x%x depthWriteMask=%d viewport=(%d,%d,%d,%d)\n",
-               depthOn, depthFunc, depthMask, vp[0], vp[1], vp[2], vp[3]);
-    }
     float hw=bw/2,hh=bh/2,hd=bd/2;
     struct Face{ float nx,ny,nz; float v[4][3]; };
     Face faces[]={
@@ -2738,7 +2762,14 @@ static void lpCurveVertex(PApplet* p, float x, float y, float z) {
         if (flat) p->vertex(q[0], q[1]); else p->vertex(q[0], q[1], q[2]);
     }
 }
+// OpenGL: what texture() and normal() set for the shape being recorded
+static GLuint g_glTex = 0;
+static float  g_glTexW = 1, g_glTexH = 1;
+static ::std::vector<::std::array<float,2>> g_glUV;        // one for each vertex, short if the last have none
+static void glShapeOver() { g_glTex = 0; g_glUV.clear(); }
+
 void PApplet::beginShape(int kind){
+    glShapeOver();
     g_curvePts.clear();  // cppmode-glcurves
     g_glContours.clear(); g_glContourCols.clear();
     g_shapeNormals.clear(); g_normalCalls = 0;
@@ -2792,11 +2823,7 @@ void PApplet::vertex(float x, float y, float u, float v) {
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
     if(_backend){ vertex(x, y, 0.0f, u, v); return; }
 #endif
-    if (!inShape) return;
-    g_shapeNormals.push_back({g_normal[0], g_normal[1], g_normal[2]});
-    shapeVerts.push_back({x, y});
-    shapeCols.push_back({fillR, fillG, fillB, fillA}); shapeVerts3D.push_back({x, y, 0.0f});
-    // UV stored for future texture mapping support
+    vertex(x, y, 0.0f, u, v);
 }
 void PApplet::vertex(float x, float y, float z, float u, float v) {
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
@@ -2810,11 +2837,11 @@ void PApplet::vertex(float x, float y, float z, float u, float v) {
         lpPushV(q);
         return; }
 #endif
-    if (!inShape) return;
-    g_shapeNormals.push_back({g_normal[0], g_normal[1], g_normal[2]});
-    shapeVerts.push_back({x, y});
-    shapeCols.push_back({fillR, fillG, fillB, fillA}); shapeVerts3D.push_back({x, y, z});
-    if (z != 0.0f) shape3D = true;
+    if (!inShape || inContour) { vertex(x, y, z); return; }
+    vertex(x, y, z);
+    g_glUV.resize(shapeVerts3D.size() - 1, {0.0f, 0.0f});
+    if (textureModeVal == IMAGE) { u /= g_glTexW; v /= g_glTexH; }
+    g_glUV.push_back({u, v});
 }
 void PApplet::beginContour(){
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
@@ -2838,7 +2865,8 @@ void PApplet::endContour()  {
 template <class F>
 static bool glBlendedFill(F applyFill, bool lit, const ::std::array<float,4>& now, int kind, const ::std::vector<::std::array<float,3>>& verts, const ::std::vector<::std::array<float,4>>& cols) {
     const bool blends = cppBlendsVertexColors();
-    if ((!blends && kind != -1) || cols.size() != verts.size() || g_glContourCols.size() != g_glContours.size()) return false;
+    const bool plain = !lit && !g_glTex;
+    if ((plain && !blends && kind != -1) || cols.size() != verts.size() || g_glContourCols.size() != g_glContours.size()) return false;
     ::std::vector<ShapePt> pts;
     auto add = [&](const ::std::array<float,3>& v, int ring, const ::std::array<float,4>& c) { pts.push_back({v[0], v[1], v[2], ring, c[0], c[1], c[2], c[3]}); };
     for (size_t i = 0; i < verts.size(); i++) add(verts[i], 0, blends ? cols[i] : now);
@@ -2846,7 +2874,7 @@ static bool glBlendedFill(F applyFill, bool lit, const ::std::array<float,4>& no
     bool mixed = false;
     for (const auto& q : pts) if (q.r != pts[0].r || q.g != pts[0].g || q.b != pts[0].b || q.a != pts[0].a) { mixed = true; break; }
     ShapeTris t;
-    bool special = mixed || lit;
+    bool special = mixed || !plain;
 #ifdef __EMSCRIPTEN__
     special = special || kind == QUADS;  // WebGL has only triangles
 #endif
@@ -2870,17 +2898,37 @@ static bool glBlendedFill(F applyFill, bool lit, const ::std::array<float,4>& no
         }
     }
     glDisable(GL_CULL_FACE);
-    if (kind != -1) { glEnable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(1.0f, 1.0f); }  // as in endShape()
     applyFill();
+    PApplet* p = PApplet::g_papplet;
+    if (g_glTex) {
+        glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, g_glTex);
+        const GLint wrap = p->textureWrapVal == REPEAT ? GL_REPEAT : GL_CLAMP_TO_EDGE;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+        if (lit && !g_ambientSet) {  // like Java: tint() colors the light, but ambient light keeps the fill color
+            const GLfloat amb[] = {now[0], now[1], now[2], now[3]};
+            glColorMaterial(GL_FRONT_AND_BACK, GL_DIFFUSE);
+            glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, amb);
+        }
+    }
     glBegin(GL_TRIANGLES);
-    for (const auto& tr : t) for (int i : tr) {
-        glColor4f(pts[i].r, pts[i].g, pts[i].b, pts[i].a);
+    for (const auto& tr : t) for (int k : tr) {
+        const size_t i = (size_t)k;
+        if (g_glTex) {
+            if (p->doTint) glColor4f(p->tintR, p->tintG, p->tintB, p->tintA); else glColor4f(1, 1, 1, 1);
+            const auto uv = i < g_glUV.size() ? g_glUV[i] : ::std::array<float,2>{0, 0};
+            glTexCoord2f(uv[0], uv[1]);
+        } else glColor4f(pts[i].r, pts[i].g, pts[i].b, pts[i].a);
         if (lit) glNormal3f(norms[i][0], norms[i][1], norms[i][2]);
         glVertex3f(pts[i].x, pts[i].y, pts[i].z);
     }
     glEnd();
+    if (g_glTex) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0); glDisable(GL_TEXTURE_2D);
+        if (lit) glFillIsMaterial();
+    }
     applyFill();
-    glDisable(GL_POLYGON_OFFSET_FILL);
     return true;
 }
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
@@ -2962,9 +3010,7 @@ void PApplet::endShape(int mode){
             default:            gm=GL_POLYGON;       break;
         }
 
-        if(doFill && shapeKind != POINTS && shapeKind != LINES && !glBlendedFill([this]{ applyFill(); }, lightsEnabled, {fillR, fillG, fillB, fillA}, shapeKind, shapeVerts3D, shapeCols)){
-            glEnable(GL_POLYGON_OFFSET_FILL);
-            glPolygonOffset(1.0f, 1.0f);
+        if((doFill || g_glTex) && shapeKind != POINTS && shapeKind != LINES && !glBlendedFill([this]{ applyFill(); }, lightsEnabled, {fillR, fillG, fillB, fillA}, shapeKind, shapeVerts3D, shapeCols)){
             applyFill();
             // cppmode-vertexfill: each vertex keeps the fill it was given, like Java
             bool perVertex = shapeCols.size() == shapeVerts3D.size();
@@ -2979,7 +3025,6 @@ void PApplet::endShape(int mode){
             glEnd();
             if (perVertex) applyFill();
             if (flatJava2D) glShadeModel(GL_SMOOTH);
-            glDisable(GL_POLYGON_OFFSET_FILL);
         }
         // POINTS and LINES use stroke color drawn directly
         if(shapeKind == POINTS){
@@ -3077,7 +3122,7 @@ void PApplet::endShape(int mode){
     // Use stencil buffer to fill arbitrary (including concave) polygons correctly.
     // This matches Java Processing's polygon fill behavior.
     if(shapeKind==-1 || shapeKind==CLOSE){
-        if(doFill && shapeVerts.size()>=3 && !glBlendedFill([this]{ applyFill(); }, lightsEnabled, {fillR, fillG, fillB, fillA}, -1, shapeVerts3D, shapeCols)){
+        if((doFill || g_glTex) && shapeVerts.size()>=3 && !glBlendedFill([this]{ applyFill(); }, lightsEnabled, {fillR, fillG, fillB, fillA}, -1, shapeVerts3D, shapeCols)){
             glDisable(GL_CULL_FACE);
 
             // Step 1: Write polygon to stencil buffer using odd-even fill rule
@@ -3254,6 +3299,16 @@ void PApplet::scale(float s)                    {if(_backend){_backend->scale(s,
 void PApplet::scale(float sx,float sy)          {if(_backend){_backend->scale(sx,sy,1);return;}glScalef(sx,sy,1);}
 void PApplet::scale(float sx,float sy,float sz) {if(_backend){_backend->scale(sx,sy,sz);return;}glScalef(sx,sy,sz);}
 void PApplet::rotate(float a)                   {if(_backend){_backend->rotate_z(a);return;}glRotatef(a*180.0f/PI,0,0,1);}
+void PApplet::rotate(float a, float x, float y, float z) {
+    const float len = ::std::sqrt(x*x + y*y + z*z);
+    if (len == 0) return;
+    x /= len; y /= len; z /= len;
+    const float c = ::std::cos(a), s = ::std::sin(a), t = 1 - c;
+    applyMatrix(t*x*x + c,   t*x*y - s*z, t*x*z + s*y, 0,
+                t*x*y + s*z, t*y*y + c,   t*y*z - s*x, 0,
+                t*x*z - s*y, t*y*z + s*x, t*z*z + c,   0,
+                0, 0, 0, 1);
+}
 void PApplet::shearX(float a)                   {if(_backend){_backend->shear_x(a);return;}float m[]={1,0,0,0,::std::tan(a),1,0,0,0,0,1,0,0,0,0,1};glMultMatrixf(m);}
 void PApplet::shearY(float a)                   {if(_backend){_backend->shear_y(a);return;}float m[]={1,::std::tan(a),0,0,0,1,0,0,0,0,1,0,0,0,0,1};glMultMatrixf(m);}
 
@@ -3624,7 +3679,7 @@ void PApplet::applyStandardModelview() {
     glFrontFace(GL_CW);
     glDisable(GL_CULL_FACE);
     glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LESS);
+    glDepthFunc(GL_LEQUAL);
 }
 
 void PApplet::ortho() {
@@ -3647,7 +3702,7 @@ void PApplet::ortho() {
     glFrontFace(GL_CW);
     glDisable(GL_CULL_FACE);
     glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LESS);
+    glDepthFunc(GL_LEQUAL);
 }
 
 void PApplet::ortho(float l, float r, float b, float t, float n, float f) {
@@ -4219,27 +4274,6 @@ void PApplet::lights() {
     glPopMatrix();
 
     lightIndex = 1;
-    {
-        GLint curFbo = 0;
-        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &curFbo);
-        double mv[16];
-        glGetDoublev(GL_MODELVIEW_MATRIX, mv);
-        GLboolean depthTestOn = glIsEnabled(GL_DEPTH_TEST);
-        GLboolean lightingOn = glIsEnabled(GL_LIGHTING);
-        GLboolean colorMatOn = glIsEnabled(GL_COLOR_MATERIAL);
-        GLfloat curFillColor[4];
-        glGetFloatv(GL_CURRENT_COLOR, curFillColor);
-        PDEBUG("PApplet::lights() TRACE: curFbo=%d depthTest=%d lighting=%d colorMaterial=%d\n",
-               curFbo, depthTestOn, lightingOn, colorMatOn);
-        PDEBUG("  mv[0]=%.3f mv[5]=%.3f mv[10]=%.3f mv[12]=%.3f mv[13]=%.3f mv[14]=%.3f\n",
-               mv[0], mv[5], mv[10], mv[12], mv[13], mv[14]);
-        double proj[16];
-        glGetDoublev(GL_PROJECTION_MATRIX, proj);
-        PDEBUG("  proj[0]=%.3f proj[5]=%.3f proj[10]=%.3f proj[11]=%.3f proj[14]=%.3f\n",
-               proj[0], proj[5], proj[10], proj[11], proj[14]);
-        PDEBUG("  currentColor (glColor state at this moment): r=%.3f g=%.3f b=%.3f a=%.3f\n",
-               curFillColor[0], curFillColor[1], curFillColor[2], curFillColor[3]);
-    }
 }
 
 void PApplet::noLights() {
@@ -4528,10 +4562,11 @@ bool PApplet::loadTTFFile(const ::std::string& path) {
 }
 
 #ifdef PROCESSING_USE_FREETYPE
-// Bake ASCII 32..127 with FreeType (hinted) into the same atlas layout the
+// Bake letters with FreeType (hinted) into the same atlas layout the
 // stb path uses, so drawing and caching stay unchanged. Returns 0 on failure.
 static int cppmodeBakeFreeType(const ::std::vector<unsigned char>& data, float px,
-                               unsigned char* bitmap, int W, int H, stbtt_bakedchar* chars) {
+                               unsigned char* bitmap, int W, int H,
+                               const ::std::vector<int>& letters, stbtt_bakedchar* chars) {
     static FT_Library lib = nullptr;
     if (!lib && FT_Init_FreeType(&lib)) { lib = nullptr; return 0; }
     FT_Face face = nullptr;
@@ -4540,8 +4575,9 @@ static int cppmodeBakeFreeType(const ::std::vector<unsigned char>& data, float p
     if (FT_Set_Char_Size(face, 0, (FT_F26Dot6)(px * 64.0f), 72, 72)) { FT_Done_Face(face); return 0; }
     ::std::memset(bitmap, 0, (size_t)W * (size_t)H);
     int x = 1, y = 1, rowH = 0;
-    for (int c = 32; c < 128; c++) {
-        stbtt_bakedchar& bc = chars[c - 32];
+    for (size_t i = 0; i < letters.size(); i++) {
+        const int c = letters[i];
+        stbtt_bakedchar& bc = chars[i];
         bc = stbtt_bakedchar{};
         if (FT_Load_Char(face, (FT_ULong)c, FT_LOAD_RENDER | FT_LOAD_NO_BITMAP | FT_LOAD_FORCE_AUTOHINT | FT_LOAD_TARGET_LIGHT)) continue;
         FT_GlyphSlot g = face->glyph;
@@ -4566,53 +4602,114 @@ static int cppmodeBakeFreeType(const ::std::vector<unsigned char>& data, float p
 }
 #endif
 
+static ::std::string g_lastTTFPath;   // file behind the active OpenGL font
+
+// The letters in the atlases: ASCII, then any other one a sketch has drawn ("ñ", "→").
+static ::std::vector<int>& cppmodeLetters() {
+    static ::std::vector<int> v = []{ ::std::vector<int> a; for (int c = 32; c < 128; c++) a.push_back(c); return a; }();
+    return v;
+}
+
+// The next letter of UTF-8 text, moving i past it. -1 for a byte that isn't one.
+static int cppmodeNextLetter(const ::std::string& s, size_t& i) {
+    unsigned char c = (unsigned char)s[i++];
+    if (c < 0x80) return c;
+    int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC2 ? 1 : 0;
+    if (!more || i + (size_t)more > s.size()) return -1;
+    int cp = c & (0x3F >> more);
+    for (int k = 0; k < more; k++) {
+        unsigned char n = (unsigned char)s[i + (size_t)k];
+        if ((n & 0xC0) != 0x80) return -1;
+        cp = cp << 6 | (n & 0x3F);
+    }
+    i += (size_t)more;
+    return cp;
+}
+
+// Where each letter of a text is in the atlas, adding the ones not seen before.
+static ::std::vector<int> cppmodeLetterSlots(const ::std::string& s) {
+    static ::std::unordered_map<int, int> where;
+    ::std::vector<int> out; out.reserve(s.size());
+    auto& letters = cppmodeLetters();
+    for (size_t i = 0; i < s.size();) {
+        int c = cppmodeNextLetter(s, i);
+        if (c < 32) continue;
+        if (c < 128) { out.push_back(c - 32); continue; }
+        auto it = where.find(c);
+        if (it == where.end()) { it = where.emplace(c, (int)letters.size()).first; letters.push_back(c); }
+        out.push_back(it->second);
+    }
+    return out;
+}
+
+// Draw every letter into one image, as large as it has to be. False if that fails.
+static bool cppmodeBakeLetters(const ::std::vector<unsigned char>& data, const stbtt_fontinfo& info, float px,
+                               ::std::vector<unsigned char>& bitmap, int& W, int& H,
+                               ::std::vector<stbtt_bakedchar>& chars) {
+    const auto& letters = cppmodeLetters();
+    const float sc = stbtt_ScaleForMappingEmToPixels(&info, px);
+    chars.assign(letters.size(), stbtt_bakedchar{});
+    for (W = H = 1024; W <= 8192; W *= 2, H *= 2) {
+        bitmap.assign((size_t)W * (size_t)H, 0);
+#ifdef PROCESSING_USE_FREETYPE
+        if (cppmodeBakeFreeType(data, px, bitmap.data(), W, H, letters, chars.data())) return true;
+        ::std::fill(bitmap.begin(), bitmap.end(), (unsigned char)0);
+#else
+        (void)data;
+#endif
+        int x = 1, y = 1, rowH = 0; bool fits = true;
+        for (size_t i = 0; i < letters.size() && fits; i++) {
+            int adv, lsb, x0, y0, x1, y1, g = stbtt_FindGlyphIndex(&info, letters[i]);
+            stbtt_GetGlyphHMetrics(&info, g, &adv, &lsb);
+            stbtt_GetGlyphBitmapBox(&info, g, sc, sc, &x0, &y0, &x1, &y1);
+            int gw = x1 - x0, gh = y1 - y0;
+            if (x + gw + 1 >= W) { x = 1; y += rowH + 1; rowH = 0; }
+            if (x + gw + 1 >= W || y + gh + 1 >= H) { fits = false; break; }
+            stbtt_MakeGlyphBitmap(&info, bitmap.data() + (size_t)y * (size_t)W + x, gw, gh, W, sc, sc, g);
+            stbtt_bakedchar& bc = chars[i];
+            bc.x0 = (unsigned short)x;        bc.y0 = (unsigned short)y;
+            bc.x1 = (unsigned short)(x + gw); bc.y1 = (unsigned short)(y + gh);
+            bc.xoff = (float)x0; bc.yoff = (float)y0; bc.xadvance = sc * (float)adv;
+            x += gw + 1;
+            if (gh > rowH) rowH = gh;
+        }
+        if (fits) return true;
+    }
+    return false;
+}
+
 void PApplet::bakeAtlas(float pixelSize) {
     if (!g_ttf.loaded) return;
-    // Cache key: rounded to nearest 0.5px to avoid float noise
-    int cacheKey = (int)::std::round(pixelSize * 2.0f);
-    // Check cache — if already baked this size, just activate it
-    auto it = g_ttf.atlasCache.find(cacheKey);
-    if (it != g_ttf.atlasCache.end()) {
-        g_ttf.current = &it->second;
-        g_ttf.texID   = g_ttf.current->texID;
-        g_ttf.chars   = g_ttf.current->chars;
+    // size rounded to the nearest 0.5px to avoid float noise
+    const int half = (int)::std::round(pixelSize * 2.0f);
+    ::std::string cacheKey = ::std::to_string(half) + "/" + ::std::to_string(cppmodeLetters().size()) + "/" + g_lastTTFPath;
+    auto use = [&](TTFAtlas& a) {
+        g_ttf.current = &a;
+        g_ttf.texID = a.texID; g_ttf.chars = a.chars.data();
+        g_ttf.atlasW = a.w;    g_ttf.atlasH = a.h;
         g_ttf.bakeSize = pixelSize;
-        return;
+    };
+    // Check cache -- if already baked, just activate it
+    auto it = g_ttf.atlasCache.find(cacheKey);
+    if (it != g_ttf.atlasCache.end()) { use(it->second); return; }
+    // a text size that changes every frame would otherwise keep them all
+    if (g_ttf.atlasCache.size() >= 64) {
+        for (auto& e : g_ttf.atlasCache) glDeleteTextures(1, &e.second.texID);
+        g_ttf.atlasCache.clear();
     }
-    // Not cached — bake a new atlas for this size
     TTFAtlas atlas;
-    g_ttf.atlasW = 1024; g_ttf.atlasH = 1024;
-    ::std::vector<unsigned char> bitmap(g_ttf.atlasW * g_ttf.atlasH);
-    int ret = 0;
-#ifdef PROCESSING_USE_FREETYPE
-    ret = cppmodeBakeFreeType(g_ttf.data, pixelSize, bitmap.data(), g_ttf.atlasW, g_ttf.atlasH, atlas.chars);
-#endif
-    if (ret == 0) ret = stbtt_BakeFontBitmap(
-        g_ttf.data.data(), 0,
-        // textSize is the font's em size (as in Java), but this call wants the
-        // full ascent-to-descent height, so convert.
-        stbtt_ScaleForMappingEmToPixels(&g_ttf.info, pixelSize) / stbtt_ScaleForPixelHeight(&g_ttf.info, 1.0f),
-        bitmap.data(), g_ttf.atlasW, g_ttf.atlasH,
-        32, 96, atlas.chars);
-    if (ret == 0) { g_ttf.loaded = false; return; }
+    ::std::vector<unsigned char> bitmap;
+    if (!cppmodeBakeLetters(g_ttf.data, g_ttf.info, pixelSize, bitmap, atlas.w, atlas.h, atlas.chars)) { g_ttf.loaded = false; return; }
     glGenTextures(1, &atlas.texID);
     glBindTexture(GL_TEXTURE_2D, atlas.texID);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    ::std::vector<unsigned char> rgba(g_ttf.atlasW * g_ttf.atlasH * 4);
-    for (int i = 0; i < g_ttf.atlasW * g_ttf.atlasH; i++) {
-        rgba[i*4+0] = rgba[i*4+1] = rgba[i*4+2] = 255;
-        rgba[i*4+3] = bitmap[i];
-    }
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, g_ttf.atlasW, g_ttf.atlasH,
+    ::std::vector<unsigned char> rgba(bitmap.size() * 4, 255);
+    for (size_t i = 0; i < bitmap.size(); i++) rgba[i*4+3] = bitmap[i];
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, atlas.w, atlas.h,
                  0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
     glBindTexture(GL_TEXTURE_2D, 0);
-    // Store in cache
-    g_ttf.atlasCache[cacheKey] = ::std::move(atlas);
-    g_ttf.current = &g_ttf.atlasCache[cacheKey];
-    g_ttf.texID   = g_ttf.current->texID;
-    g_ttf.chars   = g_ttf.current->chars;
-    g_ttf.bakeSize = pixelSize;
+    use(g_ttf.atlasCache[cacheKey] = ::std::move(atlas));
 }
 #endif // PROCESSING_HAS_STB_TRUETYPE
 
@@ -4663,8 +4760,9 @@ float PApplet::bitmapStrWidth(const ::std::string& s, int scale) {
 #if PROCESSING_HAS_STB_TRUETYPE
 float PApplet::ttfStrWidth(const ::std::string& s) {
     float x = 0;
-    for (char ch : s) {
-        if (ch < 32 || ch > 127) continue;
+    for (size_t i = 0; i < s.size();) {
+        int ch = cppmodeNextLetter(s, i);
+        if (ch < 32) continue;
         int advance, lsb;
         stbtt_GetCodepointHMetrics(&g_ttf.info, ch, &advance, &lsb);
         float sc = stbtt_ScaleForMappingEmToPixels(&g_ttf.info, g_textSize);
@@ -4673,10 +4771,6 @@ float PApplet::ttfStrWidth(const ::std::string& s) {
     return x;
 }
 
-#ifdef PROCESSING_USE_FREETYPE
-static int cppmodeBakeFreeType(const ::std::vector<unsigned char>& data, float px,
-                               unsigned char* bitmap, int W, int H, stbtt_bakedchar* chars);
-#endif
 void PApplet::drawTTFStr(float x, float y, const ::std::string& s) {
     if (!g_ttf.loaded) return;
     if (_backend && _backend->glyph_images()) {
@@ -4684,7 +4778,8 @@ void PApplet::drawTTFStr(float x, float y, const ::std::string& s) {
         // the OpenGL path uses) instead of its outline-based text, which comes
         // out soft and dim at small sizes. One white atlas image per font and
         // size, tinted with the fill colour.
-        struct LpAtlas { uint64_t img = 0; int w = 0, h = 0; stbtt_bakedchar chars[96]; };
+        struct LpAtlas { uint64_t img = 0; int w = 0, h = 0; ::std::vector<stbtt_bakedchar> chars; };
+        const ::std::vector<int> slots = cppmodeLetterSlots(s);
         static ::std::unordered_map<uint64_t, LpAtlas> lpAtlases;
         uint64_t fh = 1469598103934665603ULL;   // FNV-1a over a sample of the font file
         {
@@ -4693,22 +4788,13 @@ void PApplet::drawTTFStr(float x, float y, const ::std::string& s) {
             for (size_t i = 0; i < d.size(); i += step) { fh ^= d[i]; fh *= 1099511628211ULL; }
             fh ^= (uint64_t)d.size(); fh *= 1099511628211ULL;
         }
-        uint64_t key = fh ^ ((uint64_t)::std::llround(g_textSize * 2.0f) * 0x9E3779B97F4A7C15ULL);
+        uint64_t key = fh ^ ((uint64_t)::std::llround(g_textSize * 2.0f) * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)cppmodeLetters().size() * 0xC2B2AE3D27D4EB4FULL);
         auto it = lpAtlases.find(key);
         if (it == lpAtlases.end()) {
             LpAtlas a;
-            const int W = 1024, H = 1024;
-            ::std::vector<unsigned char> bm((size_t)W * H);
-            int ok = 0;
-#ifdef PROCESSING_USE_FREETYPE
-            ok = cppmodeBakeFreeType(g_ttf.data, g_textSize, bm.data(), W, H, a.chars);
-#endif
-            if (ok == 0) {
-                ::std::fill(bm.begin(), bm.end(), (unsigned char)0);
-                ok = stbtt_BakeFontBitmap(g_ttf.data.data(), 0,
-                        stbtt_ScaleForMappingEmToPixels(&g_ttf.info, g_textSize) / stbtt_ScaleForPixelHeight(&g_ttf.info, 1.0f),
-                        bm.data(), W, H, 32, 96, a.chars) != 0 ? 1 : 0;
-            }
+            int W = 0, H = 0;
+            ::std::vector<unsigned char> bm;
+            bool ok = cppmodeBakeLetters(g_ttf.data, g_ttf.info, g_textSize, bm, W, H, a.chars);
             if (ok) {
                 int usedH = 1;
                 for (const auto& b : a.chars) if ((int)b.y1 + 1 > usedH) usedH = (int)b.y1 + 1;
@@ -4728,9 +4814,8 @@ void PApplet::drawTTFStr(float x, float y, const ::std::string& s) {
         // just under full alpha so letters go through the blend pass (smooth edges)
         _backend->image_tint(fillR, fillG, fillB, fillA < 0.996f ? fillA : 0.996f);
         float cx = x;
-        for (char ch : s) {
-            if ((unsigned char)ch < 32 || (unsigned char)ch >= 128) continue;
-            const stbtt_bakedchar& b = a.chars[ch - 32];
+        for (int slot : slots) {
+            const stbtt_bakedchar& b = a.chars[(size_t)slot];
             float gw = (float)(b.x1 - b.x0), gh = (float)(b.y1 - b.y0);
             if (gw > 0 && gh > 0)
                 _backend->image_region(a.img,
@@ -4743,7 +4828,9 @@ void PApplet::drawTTFStr(float x, float y, const ::std::string& s) {
         else        _backend->image_no_tint();
         return;
     }
+    const ::std::vector<int> slots = cppmodeLetterSlots(s);
     bakeAtlas(g_textSize);
+    if (!g_ttf.loaded) return;
     // BUG FIX: same class of issue found in drawPGraphicsRect() -- if
     // lights() was called earlier this frame, GL_LIGHTING stays globally
     // enabled, and text glyph quads (no normal ever set) get lit/
@@ -4761,11 +4848,10 @@ void PApplet::drawTTFStr(float x, float y, const ::std::string& s) {
     // Use fill colour modulated by font alpha
     glColor4f(fillR, fillG, fillB, fillA);
     float cx = x;
-    for (char ch : s) {
-        if ((unsigned char)ch < 32 || (unsigned char)ch >= 128) continue;
+    for (int slot : slots) {
         stbtt_aligned_quad q;
         stbtt_GetBakedQuad(g_ttf.chars, g_ttf.atlasW, g_ttf.atlasH,
-                           ch - 32, &cx, &y, &q, 1);
+                           slot, &cx, &y, &q, 1);
 #ifdef __EMSCRIPTEN__
         glBegin(GL_TRIANGLES);
         glTexCoord2f(q.s0,q.t0); glVertex2f(q.x0,q.y0);
@@ -4918,7 +5004,7 @@ void PApplet::text(const ::std::string& msg, float x, float y, float w, float h)
                 ::std::string charLine;
                 for (char c : tok) {
                     ::std::string test2 = charLine + c;
-                    if (!charLine.empty() && getLineWidth(test2) > w) {
+                    if (!charLine.empty() && ((unsigned char)c & 0xC0) != 0x80 && getLineWidth(test2) > w) {
                         if (cy + g_textSize <= maxY) _boxLines.emplace_back(charLine, cy);
                         charLine.clear();
                         cy += leading;
@@ -4934,7 +5020,7 @@ void PApplet::text(const ::std::string& msg, float x, float y, float w, float h)
             ::std::string charLine;
             for (char c : tok) {
                 ::std::string test2 = charLine + c;
-                if (!charLine.empty() && getLineWidth(test2) > w) {
+                if (!charLine.empty() && ((unsigned char)c & 0xC0) != 0x80 && getLineWidth(test2) > w) {
                     if (cy + g_textSize <= maxY) _boxLines.emplace_back(charLine, cy);
                     charLine.clear();
                     cy += leading;
@@ -5487,21 +5573,14 @@ void PApplet::image(PImage* img, float dx1,float dy1,float dx2,float dy2,
 }
 
 void PApplet::imageMode(int m){currentImageMode=m;}  // resolved in image(), not forwarded
-void PApplet::tint(float gray)           {tint(gray, colorMaxA);}
-void PApplet::tint(float gray, float a) {
-    // tint(gray, alpha) -- both in 0-255 range like Processing Java
-    tintR = tintG = tintB = gray / 255.f;
-    tintA = a / 255.f;
+void PApplet::tint(color c) {
+    unsigned v = c.value;
+    tintR = (v >> 16 & 255) / 255.f; tintG = (v >> 8 & 255) / 255.f; tintB = (v & 255) / 255.f; tintA = (v >> 24) / 255.f;
     doTint = true;
 }
-void PApplet::tint(float r, float g, float b, float a) {
-    // tint(r, g, b, alpha) -- all in 0-255 range
-    tintR = r / 255.f;
-    tintG = g / 255.f;
-    tintB = b / 255.f;
-    tintA = a / 255.f;
-    doTint = true;
-}
+void PApplet::tint(float gray)           { tint(gray, colorMaxA); }
+void PApplet::tint(float gray, float a)  { tint(makeColor(gray, a)); }      // in colorMode()'s ranges, like fill()
+void PApplet::tint(float r, float g, float b, float a) { tint(makeColor(r, g, b, a)); }
 void PApplet::tint(float r, float g, float b) { tint(r, g, b, colorMaxA); }
 void PApplet::noTint(){
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
@@ -5706,8 +5785,18 @@ static void cppmodeLpBlit(PApplet* app, int sx, int sy, int sw, int sh, int dx, 
 color PApplet::get(int x, int y) {
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
     if (_backend) {  // cppmode-lpcopy
-        ::std::vector<unsigned int> px; int W = 0, H = 0; float s = 1;
-        if (x < 0 || y < 0 || x >= width || y >= height || !cppmodeLpRead(this, px, W, H, s)) return color(0u);
+        if (x < 0 || y < 0 || x >= width || y >= height) return color(0u);
+        // Reading the canvas takes milliseconds: look again only after something was drawn,
+        // or a sketch that asks for every pixel would never finish
+        static ::std::vector<unsigned int> px;
+        static int W = 0, H = 0, w = 0, h = 0;
+        static float s = 1;
+        static uint64_t calls = 0, canvas = 0;
+        const uint64_t now = static_cast<LibProcessingBackend*>(_backend)->cpp_current_gid();
+        if (px.empty() || calls != lpCalls || canvas != now || w != width || h != height) {
+            if (!cppmodeLpRead(this, px, W, H, s)) { px.clear(); return color(0u); }
+            calls = lpCalls; canvas = now; w = width; h = height;
+        }
         int X = ::std::min(W - 1, (int)(x * s)), Y = ::std::min(H - 1, (int)(y * s));
         return color(px[(size_t)Y * W + X]);
     }
@@ -5906,6 +5995,7 @@ static void cursor_pos_cb(GLFWwindow*, double x, double y) {
       else                  { p->mouseMoved();   p->mouseMoved(me2);   }
     }
 }
+static int s_clickCount = 1;
 static void mouse_btn_cb(GLFWwindow*, int btn, int action, int mods) {
     auto* p = PApplet::g_papplet; if(!p) return;
     p->g_currentMods = mods;
@@ -5923,7 +6013,13 @@ static void mouse_btn_cb(GLFWwindow*, int btn, int action, int mods) {
           auto ct=(p->g_currentMods&GLFW_MOD_CONTROL)!=0;
           auto al=(p->g_currentMods&GLFW_MOD_ALT)!=0;
           auto me=(p->g_currentMods&GLFW_MOD_SUPER)!=0;
-          MouseEvent ev{(float)p->mouseX, (float)p->mouseY, p->mouseButton, 1, sh, ct, al, me, MouseEvent::PRESS};
+          // a second press soon after the first, in the same place, is a double click: getCount() == 2
+          static double lastTime = -1; static float lastX = 0, lastY = 0; static int lastBtn = -1;
+          double now = glfwGetTime();
+          s_clickCount = (lastTime >= 0 && now - lastTime < 0.5 && btn == lastBtn &&
+                          ::std::fabs(p->mouseX - lastX) < 4 && ::std::fabs(p->mouseY - lastY) < 4) ? s_clickCount + 1 : 1;
+          lastTime = now; lastX = p->mouseX; lastY = p->mouseY; lastBtn = btn;
+          MouseEvent ev{(float)p->mouseX, (float)p->mouseY, p->mouseButton, s_clickCount, sh, ct, al, me, MouseEvent::PRESS};
           if (p->_setupDone) { p->mousePressed(); p->mousePressed(ev); }  // cppmode-events
         }
         p->mouseWasPressed = true;
@@ -5934,21 +6030,23 @@ static void mouse_btn_cb(GLFWwindow*, int btn, int action, int mods) {
         bool anyMouse=false;
         for(int i=0;i<8;i++) if(p->mouseButtons[i]){anyMouse=true;break;}
         p->_mousePressed=anyMouse;
-        p->mouseButton = p->mouseButtons[GLFW_MOUSE_BUTTON_LEFT]   ? LEFT  :
-                         p->mouseButtons[GLFW_MOUSE_BUTTON_RIGHT]  ? RIGHT :
-                         p->mouseButtons[GLFW_MOUSE_BUTTON_MIDDLE] ? CENTER : -1;
+        // mouseReleased() and mouseClicked() see the button that was let go, like Java
+        p->mouseButton = btn == GLFW_MOUSE_BUTTON_LEFT ? LEFT : btn == GLFW_MOUSE_BUTTON_RIGHT ? RIGHT : CENTER;
         { auto sh=(p->g_currentMods&GLFW_MOD_SHIFT)!=0;
           auto ct=(p->g_currentMods&GLFW_MOD_CONTROL)!=0;
           auto al=(p->g_currentMods&GLFW_MOD_ALT)!=0;
           auto me=(p->g_currentMods&GLFW_MOD_SUPER)!=0;
-          MouseEvent ev{(float)p->mouseX, (float)p->mouseY, p->mouseButton, 1, sh, ct, al, me, MouseEvent::RELEASE};
+          MouseEvent ev{(float)p->mouseX, (float)p->mouseY, p->mouseButton, s_clickCount, sh, ct, al, me, MouseEvent::RELEASE};
           if (p->_setupDone) { p->mouseReleased(); p->mouseReleased(ev); }
           if(p->mouseWasPressed && p->_setupDone) {
-              MouseEvent ce{(float)p->mouseX, (float)p->mouseY, p->mouseButton, 1, sh, ct, al, me, MouseEvent::CLICK};
+              MouseEvent ce{(float)p->mouseX, (float)p->mouseY, p->mouseButton, s_clickCount, sh, ct, al, me, MouseEvent::CLICK};
               p->mouseClicked(); p->mouseClicked(ce);
           }
         }
         p->mouseWasPressed=false;
+        p->mouseButton = p->mouseButtons[GLFW_MOUSE_BUTTON_LEFT]   ? LEFT  :
+                         p->mouseButtons[GLFW_MOUSE_BUTTON_RIGHT]  ? RIGHT :
+                         p->mouseButtons[GLFW_MOUSE_BUTTON_MIDDLE] ? CENTER : -1;
     }
 }
 static void scroll_cb(GLFWwindow*,double xoffset,double yoffset){
@@ -5967,13 +6065,18 @@ static void scroll_cb(GLFWwindow*,double xoffset,double yoffset){
     }
 }
 
+// the character each key last typed, so keyReleased() gets 'B' or 'ñ' and not the bare key
+static ::std::unordered_map<int, char16_t> s_typedChar;
+static int s_lastKeyDown = -1;
+
 static void char_cb(GLFWwindow*, unsigned int codepoint) {
     auto* p = PApplet::g_papplet; if(!p) return;
     if (p->_backend) p->_backend->input_char(0, codepoint);
     // char_cb fires after key_cb for printable keys, with the correct
     // Unicode character (shift/caps/layout all applied).
-    if (codepoint < 128) {
+    if (codepoint < 0xFFFF) {
         p->key = (char16_t)codepoint;
+        if (s_lastKeyDown >= 0) s_typedChar[s_lastKeyDown] = (char16_t)codepoint;
     }
     // Fire deferred keyPressed() now that p->key has the correct char value
     if (p->g_pendingKeyPressed) {
@@ -6120,6 +6223,7 @@ static void key_cb(GLFWwindow* w, int k, int scancode, int action, int mods) {
     if (p->_backend) p->_backend->input_key((uint32_t)k, action != GLFW_RELEASE);
     if (action == GLFW_PRESS || action == GLFW_REPEAT) {
         if (action == GLFW_PRESS) s_pressedScancodes.insert(scancode);
+        s_lastKeyDown = k; s_typedChar.erase(k);
         p->_keyPressed = true;
         if(k>=0&&k<349) p->keys[k]=true;
         { int pk=glfw_to_processing_keycode(k); if(pk>=0&&pk<256) {
@@ -6162,6 +6266,8 @@ static void key_cb(GLFWwindow* w, int k, int scancode, int action, int mods) {
                 p->key = CODED; // no (char) cast -- key is now int, casting to char would truncate 0xFFFF back down to the original bug
                 break;
             default:
+                // Num Lock, Print Screen, Menu...: no character will follow
+                if (k >= GLFW_KEY_ESCAPE && !(k >= GLFW_KEY_KP_0 && k <= GLFW_KEY_KP_EQUAL)) { p->key = CODED; break; }
                 // Printable p->key: if a modifier (Ctrl/Alt) is held, char_cb will
                 // NOT fire on Windows for Ctrl+letter combos. Fire immediately.
                 // If no modifier, defer to char_cb so p->key gets the correct char.
@@ -6183,6 +6289,8 @@ static void key_cb(GLFWwindow* w, int k, int scancode, int action, int mods) {
         if (!p->g_pendingKeyPressed) {
             if(action==GLFW_PRESS) p->_eventDrewSomething=true;
             if (p->_setupDone) { p->keyPressed(); p->keyPressed(KeyEvent{p->key, p->keyCode, (p->g_currentMods&GLFW_MOD_SHIFT)!=0, (p->g_currentMods&GLFW_MOD_CONTROL)!=0, (p->g_currentMods&GLFW_MOD_ALT)!=0, (p->g_currentMods&GLFW_MOD_SUPER)!=0, KeyEvent::PRESS}); }
+            // Enter, Backspace, Tab and Delete type a character in Java; char_cb never sees them
+            if (p->_setupDone && (p->key == 8 || p->key == 9 || p->key == 10 || p->key == 127)) { p->keyTyped(); p->keyTyped(KeyEvent{p->key, p->keyCode, (p->g_currentMods&GLFW_MOD_SHIFT)!=0, (p->g_currentMods&GLFW_MOD_CONTROL)!=0, (p->g_currentMods&GLFW_MOD_ALT)!=0, (p->g_currentMods&GLFW_MOD_SUPER)!=0, KeyEvent::TYPE}); }
             // Java Processing: ESC closes the sketch unless keyPressed() set p->key=0
             if (p->key == (char16_t)27 && p->gWindow)
                 glfwSetWindowShouldClose(p->gWindow, GLFW_TRUE);
@@ -6204,7 +6312,8 @@ static void key_cb(GLFWwindow* w, int k, int scancode, int action, int mods) {
         // Fix A: translate key/keyCode atomically from k, not from stale globals
         char16_t relKey; int relKeyCode;
         translate_glfw_key(k, &relKey, &relKeyCode);
-        p->key = relKey; p->keyCode = relKeyCode;
+        auto typed = s_typedChar.find(k);
+        p->key = typed != s_typedChar.end() ? typed->second : relKey; p->keyCode = relKeyCode;
         if (p->_setupDone) { p->keyReleased(); p->keyReleased(KeyEvent{p->key, p->keyCode, (p->g_currentMods&GLFW_MOD_SHIFT)!=0, (p->g_currentMods&GLFW_MOD_CONTROL)!=0, (p->g_currentMods&GLFW_MOD_ALT)!=0, (p->g_currentMods&GLFW_MOD_SUPER)!=0, KeyEvent::RELEASE}); }
     }
 }
@@ -6277,7 +6386,29 @@ static void fbsize_cb(GLFWwindow*,int fw,int fh){
 // Called from main() before run() if --debug flag is present
 void PApplet::enableDebugConsole(){_doEnableDebugConsole();}
 
+// An exported sketch opened from a file manager starts in the home folder (or in / on a
+// Mac): go to where the program is if that is where its data/ and font are. Run sets the path itself.
+static void cppmodeGoToSketchFolder() {
+#ifndef __EMSCRIPTEN__
+    namespace fs = ::std::filesystem;
+    if (!processingEnvironmentVariable("PROCESSING_SKETCH_PATH").empty()) return;
+    ::std::error_code ec;
+    fs::path exe;
+#ifdef _WIN32
+    wchar_t b[4096]; DWORD n = GetModuleFileNameW(nullptr, b, 4096); exe = ::std::wstring(b, n);
+#elif defined(__APPLE__)
+    char b[4096]; uint32_t n = sizeof b; if (_NSGetExecutablePath(b, &n) == 0) exe = fs::canonical(b, ec);
+#else
+    exe = fs::read_symlink("/proc/self/exe", ec);
+#endif
+    auto hasFiles = [&](const fs::path& d) { return fs::is_directory(d / "data", ec) || fs::exists(d / "ProcessingSansPro-Regular.ttf", ec); };
+    if (exe.empty() || hasFiles(".") || !hasFiles(exe.parent_path())) return;
+    fs::current_path(exe.parent_path(), ec);
+#endif
+}
+
 void PApplet::run(){
+    cppmodeGoToSketchFolder();
     PDEBUG("CppMode build stamp: %s\n", PROCESSING_BUILD_STAMP);
     PDEBUG("Debug mode ON -- PApplet::run() starting\n");
     g_papplet = this;
@@ -6299,7 +6430,6 @@ void PApplet::run(){
     // Write directly to a file since -mwindows kills stderr on Windows
     setvbuf(stdout, nullptr, _IONBF, 0);
     ::std::srand((unsigned)::std::time(nullptr));
-    initPerlin(0); // initialize noise table with default seed
 
 #if defined(__APPLE__)
     // Make this process a foreground app so GLFW can create windows.
@@ -6330,7 +6460,7 @@ void PApplet::run(){
     glfwInitHint(GLFW_COCOA_CHDIR_RESOURCES, GLFW_FALSE);
 #endif
     if(!glfwInit()){
-        fprintf(stderr, "[ERR] glfwInit() failed. Make sure libglfw3.dll is next to ide.exe\n");
+        fprintf(stderr, "[ERR] The sketch could not open a window (glfwInit failed). On Linux it needs a desktop: DISPLAY or WAYLAND_DISPLAY is not set, or cannot be reached.\n");
 #ifdef _WIN32
         MessageBoxA(NULL, "glfwInit() failed.\nMake sure libglfw3.dll and glew32.dll are next to ide.exe", "processing-cpp Error", MB_OK|MB_ICONERROR);
 #endif
@@ -6358,10 +6488,35 @@ void PApplet::run(){
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
 #else
     glfwWindowHint(GLFW_SAMPLES,4);
+#ifdef __EMSCRIPTEN__
+    // Browsers empty the canvas after every frame unless told not to. In Processing, what
+    // is drawn stays until something covers it.
+    EM_ASM({
+        var canvas = Module.canvas;
+        var getContext = canvas.getContext;
+        canvas.getContext = function(kind, wanted) {
+            var options = Object.assign({}, wanted);
+            options.preserveDrawingBuffer = true;
+            return getContext.call(canvas, kind, options);
+        };
+    });
+#endif
     glfwWindowHint(GLFW_STENCIL_BITS,8);
 #endif
     glfwWindowHint(GLFW_RESIZABLE,isResizable?GLFW_TRUE:GLFW_FALSE);
     glfwWindowHint(GLFW_STENCIL_BITS,8);
+    // like Java, the window is named after the sketch: the IDE says its name, an exported sketch is its own file
+    if (g_sketchName == "Sketch") {
+        ::std::string name = processingEnvironmentVariable("PROCESSING_SKETCH_NAME");
+#if defined(__linux__)
+        if (name.empty()) { char b[4096]; ssize_t n = readlink("/proc/self/exe", b, sizeof b); if (n > 0) name.assign(b, n); }
+#elif defined(_WIN32)
+        if (name.empty()) { char b[4096]; DWORD n = GetModuleFileNameA(nullptr, b, sizeof b); name.assign(b, n); }
+#endif
+        name = name.substr(name.find_last_of("/\\") + 1);
+        if (name.size() > 4 && name.substr(name.size() - 4) == ".exe") name.resize(name.size() - 4);
+        if (!name.empty()) g_sketchName = name;
+    }
     // cppmode-fscreate: fullScreen() in settings() creates the window on the monitor directly, so
     // tiling window managers (i3, sway) never tile a normal window first and then resize it.
     {
@@ -6405,8 +6560,15 @@ void PApplet::run(){
         _backend->init((uint64_t)(uintptr_t)glfwGetCocoaWindow(gWindow), 0,
                        (uint32_t)winWidth,(uint32_t)winHeight,1.0f);
 #else
-        const char* wl = getenv("WAYLAND_DISPLAY");
-        if (wl && wl[0]) {
+        // Ask GLFW which one it opened the window with: WAYLAND_DISPLAY is also set
+        // when GLFW has no Wayland support and uses X11, like Ubuntu 24.04's.
+        bool wayland = glfwGetWaylandDisplay && glfwGetWaylandWindow;
+        if (wayland && glfwGetX11Display && glfwGetX11Window) {
+            auto prev = glfwSetErrorCallback(nullptr);   // the one not in use reports an error
+            wayland = glfwGetWaylandDisplay() != nullptr;
+            glfwSetErrorCallback(prev); glfwGetError(nullptr);
+        }
+        if (wayland) {
             _backend->init((uint64_t)glfwGetWaylandWindow(gWindow),
                            (uint64_t)glfwGetWaylandDisplay(),
                            (uint32_t)winWidth,(uint32_t)winHeight,1.0f);
@@ -6574,6 +6736,10 @@ void PApplet::run(){
 #endif
     _setupDone = true; // enable winsize_cb to update projection after settle
     if (!defaultP3D) setProjection(winWidth, winHeight);
+#ifndef CPPMODE_BACKEND_LIBPROCESSING
+    // setup() can draw in 3D too, and static sketches draw everything there
+    else { glLightsOff(); glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL); glDisable(GL_CULL_FACE); glFrontFace(GL_CW); applyDefaultCamera(); }
+#endif
 
     this->setup();
     // Real Processing's actual default is smooth(2) -- antialiased --
@@ -6610,7 +6776,7 @@ void PApplet::run(){
             // be empty for static sketches, or may draw content for structured ones).
             glViewport(0, 0, fbW, fbH);
             glEnable(GL_DEPTH_TEST);
-            glDepthFunc(GL_LESS);
+            glDepthFunc(GL_LEQUAL);
             glDisable(GL_CULL_FACE);
             glFrontFace(GL_CW);
                     // Do NOT clear -- this->setup() already drew to the back buffer.
@@ -6619,8 +6785,11 @@ void PApplet::run(){
         } else {
             setProjection(logicalW, logicalH);
         }
+        // libprocessing only shows what is between these two, setup()'s drawing included
+        if (_backend) _backend->begin_draw();
         ++frameCount; { /* cppmode-measured-fps */ static auto _cppT = std::chrono::steady_clock::now(); auto _cppN = std::chrono::steady_clock::now(); double _cppD = std::chrono::duration<double>(_cppN - _cppT).count(); _cppT = _cppN; if (frameCount > 1 && _cppD > 0) { float _cppR = (float)(1.0 / _cppD); _frameRate = frameCount == 2 ? _cppR : _frameRate * 0.9f + _cppR * 0.1f; } }; this->draw();
                 mouseDX = 0; mouseDY = 0;  // reset delta each frame
+        if (_backend) _backend->end_draw();
         flushPoints(); // flush any pending points before swap
         saveToPersist(); // save back buffer before swap for next frame restore
         glfwSwapBuffers(gWindow);
@@ -6655,15 +6824,13 @@ void PApplet::run(){
     for(int _flush=0; _flush<10; _flush++) glfwPollEvents();
     glfwSetWindowShouldClose(gWindow, GLFW_FALSE);
     if (g_exitRequested) glfwSetWindowShouldClose(gWindow, GLFW_TRUE);  // exit() in setup()
-    // For looping sketches: clear both buffers to bgColor so the
-    // front-to-back blit starts from the correct background color.
-    // For static sketches (noLoop): don't clear - preserve what this->setup() drew.
+    // What setup() drew stays until draw() covers it, as in Java. Both buffers get
+    // it. (A sketch that doesn't loop did this above.)
     if(looping){
-        for(int _b=0;_b<2;_b++){
-            glClearColor(bgR,bgG,bgB,bgA);
-            glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
-            glfwSwapBuffers(gWindow);
-        }
+        flushPoints();
+        saveToPersist();
+        glfwSwapBuffers(gWindow);
+        restoreFromPersist();
     }
 #endif
 #ifndef __EMSCRIPTEN__
@@ -6675,7 +6842,7 @@ void PApplet::run(){
             if(defaultP3D){
                 glViewport(0, 0, fbW, fbH);
                 glEnable(GL_DEPTH_TEST);
-                glDepthFunc(GL_LESS);
+                glDepthFunc(GL_LEQUAL);
                 glDisable(GL_CULL_FACE);
                 glFrontFace(GL_CW);
                             // Do NOT clear color here -- the sketch calls background() itself.
@@ -6737,10 +6904,6 @@ void PApplet::run(){
                 glMatrixMode(GL_MODELVIEW); glLoadIdentity();
                 glDisable(GL_DEPTH_TEST);
                 glDisable(GL_LIGHTING);
-                // Restore previous frame content from persist FBO.
-                // Sketches that call background() will overwrite this.
-                // Sketches that don't (like Continuous Lines) preserve their drawn content.
-                if(!_backgroundCalledThisFrame) restoreFromPersist();
                 glClear(GL_DEPTH_BUFFER_BIT);
             }
 
@@ -6796,9 +6959,13 @@ void PApplet::run(){
                 else glGetError();
             }
 
-            // Only save persist FBO if sketch uses persistence (no background() call)
-            if(!_backgroundCalledThisFrame) saveToPersist();
+            // Swapping hands back the buffer from two frames ago. Copy this frame into it,
+            // so that whatever the next frame or a mouse event draws lands on top of what
+            // is on the screen. Sketches that call background() only now and then need it too.
+            flushPoints();
+            saveToPersist();
             glfwSwapBuffers(gWindow);
+            restoreFromPersist();
         }
         glfwPollEvents();
         if (PApplet::g_papplet && PApplet::g_papplet->_backend)
@@ -6868,7 +7035,7 @@ void PApplet::run(){
             if(p->defaultP3D){
                 glViewport(0, 0, p->winWidth, p->winHeight);
                 glEnable(GL_DEPTH_TEST);
-                glDepthFunc(GL_LESS);
+                glDepthFunc(GL_LEQUAL);
                 glDisable(GL_CULL_FACE);
                 glFrontFace(GL_CW);
                             glClear(GL_DEPTH_BUFFER_BIT);
@@ -6921,6 +7088,13 @@ void PGraphics::stroke(color c)                        { if(PApplet::g_papplet) 
 void PGraphics::fill(float g, float a)                 { if(PApplet::g_papplet) PApplet::g_papplet->fill(g,a); }
 void PGraphics::fill(color c)                          { if(PApplet::g_papplet) PApplet::g_papplet->fill(c); }
 void PGraphics::background(color c)                    { if(PApplet::g_papplet) PApplet::g_papplet->background(c); }
+void PGraphics::tint(color c)                          { if(PApplet::g_papplet) PApplet::g_papplet->tint(c); }
+void PGraphics::fill(color c, float a)                 { if(PApplet::g_papplet) PApplet::g_papplet->fill(c,a); }
+void PGraphics::stroke(color c, float a)               { if(PApplet::g_papplet) PApplet::g_papplet->stroke(c,a); }
+void PGraphics::background(color c, float a)           { if(PApplet::g_papplet) PApplet::g_papplet->background(c,a); }
+void PGraphics::tint(color c, float a)                 { if(PApplet::g_papplet) PApplet::g_papplet->tint(c,a); }
+void PGraphics::background(float gray, float a)        { if(PApplet::g_papplet) PApplet::g_papplet->background(gray,a); }
+void PGraphics::tint(float r,float g,float b)          { if(PApplet::g_papplet) PApplet::g_papplet->tint(r,g,b); }
 void PGraphics::beginShape(int kind)                   { if(PApplet::g_papplet) PApplet::g_papplet->beginShape(kind); }
 void PGraphics::vertex(float x, float y, float z)     { if(PApplet::g_papplet) PApplet::g_papplet->vertex(x,y,z); }
 void PGraphics::camera()                               { if(PApplet::g_papplet) PApplet::g_papplet->camera(); }
@@ -8141,9 +8315,9 @@ void PApplet::shape(const PShape& s,float x,float y,float w,float h) {
 // PFONT / TYPOGRAPHY
 // =============================================================================
 // Internal helper -- try to load a TTF by path
-static ::std::string g_lastTTFPath;   // file behind the active OpenGL font
 bool PApplet::tryLoadTTF(const ::std::string& path, float size) {
 #if PROCESSING_HAS_STB_TRUETYPE
+    if (g_ttf.loaded && !path.empty() && path == g_lastTTFPath) { g_textSize = size; return true; }  // textFont() in every frame
     if (loadTTFFile(path)) {
         g_ttf.loaded = true;
         g_lastTTFPath = path;
@@ -8164,8 +8338,6 @@ PFont PApplet::loadFont(const ::std::string& filename) {
 }
 
 // createFont -- creates font from a name/path and size
-static ::std::vector<PFont>* _fontPool_ptr = nullptr;
-static ::std::vector<PFont>& _fontPool = *(_fontPool_ptr ? _fontPool_ptr : (_fontPool_ptr = new ::std::vector<PFont>()));
 PFont* PApplet::createFont(const ::std::string& name, float size, bool /*smooth*/) {
     PFont f(name, size);
     // Try as file path first, then common system paths
@@ -8264,10 +8436,19 @@ PFont* PApplet::createFont(const ::std::string& name, float size, bool /*smooth*
     #endif
 
     bool found = false;
+#if PROCESSING_HAS_STB_TRUETYPE
+    const ::std::string before = g_ttf.loaded ? g_lastTTFPath : "";
+#endif
+    const float sizeBefore = g_textSize;
     for (auto& p : paths) {
         if (tryLoadTTF(p, size)) { found = true; break; }
     }
     if (found) { f.path = g_lastTTFPath; f.loaded = true; }
+#if PROCESSING_HAS_STB_TRUETYPE
+    // creating a font doesn't choose it: that's textFont()
+    if (found && !before.empty()) tryLoadTTF(before, sizeBefore);
+#endif
+    g_textSize = sizeBefore;
     if (!found) {
         ::std::cerr << "[font] Could not find font: " << name << "\n";
         ::std::cerr << "[font] Put the .ttf file in your sketch's data/ folder\n";
@@ -8300,9 +8481,6 @@ void PApplet::textureWrap(int mode){
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
     if(_backend) return;
 #endif
-    GLint wrap=mode==REPEAT?GL_REPEAT:GL_CLAMP_TO_EDGE;
-    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,wrap);
-    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,wrap);
 }
 void PApplet::texture(PImage& img){
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
@@ -8324,7 +8502,9 @@ void PApplet::texture(PImage& img){
         return; }
 #endif
     if(img.dirty)img.uploadTexture();
-    if(img.texID){ glEnable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,img.texID); }
+    // the shape turns it on when it is drawn: left on here, it colored everything after the shape
+    g_glTex = img.texID;
+    g_glTexW = img.width > 0 ? (float)img.width : 1.0f; g_glTexH = img.height > 0 ? (float)img.height : 1.0f;
 }
 
 // =============================================================================
@@ -8636,6 +8816,17 @@ void PApplet::copy(int sx,int sy,int sw,int sh,int dx,int dy,int dw,int dh){
 #endif
     blend(sx,sy,sw,sh,dx,dy,dw,dh,BLEND);
 }
+// Part of an image, and a whole one, straight onto the canvas: no tint(), no imageMode()
+void PApplet::copy(PImage* src,int sx,int sy,int sw,int sh,int dx,int dy,int dw,int dh){
+    if (!src) return;
+    const bool all = sx == 0 && sy == 0 && sw == src->width && sh == src->height;
+    PImage* part = all ? src : src->get(sx, sy, sw, sh);
+    pushStyle(); noTint(); imageMode(CORNER);
+    image(part, dx, dy, dw, dh);
+    popStyle();
+    if (!all && !_backend) delete part;   // libprocessing still needs it when the frame ends
+}
+void PApplet::set(int x,int y,PImage* img){ if (img) copy(img, 0, 0, img->width, img->height, x, y, img->width, img->height); }
 
 // =============================================================================
 // getRegion

@@ -96,6 +96,16 @@ struct Checks : public PApplet {
         ps.setFill(color(0, 255, 0)); CHECK(ps.fillG, 1.0f); ps.setFill(false); CHECK(ps.hasFill, false);
         ps.setStroke(0xFF0000FFu); CHECK(ps.strokeB, 1.0f); CHECK(ps.hasStroke, true);
     }
+    // random() and noise() after a seed: the numbers are the ones Java Processing 4.4.4 gives
+    {
+        randomSeed(42); CHECK(random(10), 7.2756367f); CHECK(random(-5, 5), -4.453348f);
+        CHECK(randomGaussian(), 1.1027445f);            CHECK(randomGaussian(), -1.1512367f);
+        noiseSeed(7);   CHECK(noise(0), 0.6850303f);    CHECK(noise(0.37f, 0, 0), 0.60184324f);
+        CHECK(noise(1.3f, 2.7f), 0.4016627f);
+        Random r(99);   CHECK(r.nextInt(), -1192035722); CHECK(r.nextInt(10), 8); CHECK(r.nextInt(16), 5);
+        CHECK(r.nextLong(), -5343460180584568504LL);     CHECK(r.nextFloat(), 0.39160794f);
+        CHECK(random(5, 2), 5.0f);                       CHECK(random(0), 0.0f);
+    }
     std::printf("%d/%d runtime checks pass\n", g_total - g_fail, g_total);
     return g_fail ? 1 : 0;
   }
