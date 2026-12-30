@@ -66,7 +66,6 @@ jobs:
       # Its folder goes first: macOS and Windows don't tell processing.h from
       # src/Processing.h, so with src first <processing.h> finds the wrong file.
       - name: Build libprocessing cache
-        continue-on-error: true
         run: |
           D=cache/linux-x64-libprocessing; mkdir -p "$D"
           H=libs/linux-x64/libprocessing/include
@@ -141,7 +140,6 @@ jobs:
       # Its folder goes first: macOS and Windows don't tell processing.h from
       # src/Processing.h, so with src first <processing.h> finds the wrong file.
       - name: Build libprocessing cache
-        continue-on-error: true
         shell: msys2 {0}
         run: |
           D=cache/windows-x64-libprocessing; mkdir -p "$D"
@@ -204,7 +202,6 @@ jobs:
       # Its folder goes first: macOS and Windows don't tell processing.h from
       # src/Processing.h, so with src first <processing.h> finds the wrong file.
       - name: Build libprocessing cache
-        continue-on-error: true
         run: |
           D=cache/${{ matrix.plat }}-libprocessing; mkdir -p "$D"
           H=libs/${{ matrix.plat }}/libprocessing/include

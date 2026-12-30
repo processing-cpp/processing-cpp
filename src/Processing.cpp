@@ -141,13 +141,17 @@ static int lpMsaaSamples(bool on, int level) { return (!on || level <= 1) ? 0 : 
 // macOS, X11 or Wayland on Linux
 #  if defined(_WIN32)
 #    define GLFW_EXPOSE_NATIVE_WIN32
-#  elif defined(__APPLE__)
-#    define GLFW_EXPOSE_NATIVE_COCOA
-#  else
+#  elif !defined(__APPLE__)
 #    define GLFW_EXPOSE_NATIVE_X11
 #    define GLFW_EXPOSE_NATIVE_WAYLAND
 #  endif
-#  include <GLFW/glfw3native.h>
+#  if defined(__APPLE__)
+// declared here, because glfw3native.h includes ApplicationServices.h, which
+// Xcode 26 refuses to compile as C++26 (arithmetic between different enums)
+extern "C" void* glfwGetCocoaWindow(GLFWwindow* window);
+#  else
+#    include <GLFW/glfw3native.h>
+#  endif
 #  if defined(__linux__)
 // Distributions build GLFW with X11, Wayland or both; a function it lacks is
 // null here instead of a link error (Ubuntu 24.04's GLFW has only X11)
@@ -3488,7 +3492,7 @@ static void lpStrokeSphere(float r, int u, int v) {
     if (!a || !a->doStroke || !(r > 0)) return;
     ::std::vector<::std::array<float, 3>> l;
     // lines on the far side of a filled sphere can't be seen: leave them out
-    double eye[3] = {0, 0, 0}, far = 0;
+    double eye[3] = {0, 0, 0}, horizon = 0;  // not "far": windows.h defines that away
     auto* be = static_cast<LibProcessingBackend*>(a->_backend);
     bool cull = a->doFill && a->fillA >= 1.0f && a->defaultP3D && !be->_cpp_saved_gid && g_lpProjKind != 2 && !g_lpDepthOff;
     if (cull) {  // the camera, in the sphere's own coordinates
@@ -3504,13 +3508,13 @@ static void lpStrokeSphere(float r, int u, int v) {
             eye[k] = d[0] * c[0] + d[1] * c[1] + d[2] * c[2];
         }
         if (det == 0) cull = false;
-        else { for (double& k : eye) k /= det; far = (double)r * r - 0.2 * r * ::std::sqrt(eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]); }
+        else { for (double& k : eye) k /= det; horizon = (double)r * r - 0.2 * r * ::std::sqrt(eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]); }
         if (eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2] <= (double)r * r) cull = false;  // from the inside
     }
     auto at = [&](int i, int j) { const float s = PI * i / v, t = TWO_PI * (j % u) / u;
         l.push_back({r * ::std::sin(s) * ::std::cos(t), r * ::std::cos(s), r * ::std::sin(s) * ::std::sin(t)});
         if (cull && l.size() % 2 == 0) {
-            auto seen = [&](const ::std::array<float, 3>& p) { return p[0] * eye[0] + p[1] * eye[1] + p[2] * eye[2] > far; };
+            auto seen = [&](const ::std::array<float, 3>& p) { return p[0] * eye[0] + p[1] * eye[1] + p[2] * eye[2] > horizon; };
             if (!seen(l[l.size() - 1]) && !seen(l[l.size() - 2])) l.resize(l.size() - 2);
         } };
     for (int i = 1; i <= v; i++) for (int j = 0; j < u; j++) {  // the sides of its triangles, as in Java

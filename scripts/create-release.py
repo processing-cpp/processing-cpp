@@ -128,7 +128,7 @@ def wait_for_run(workflow_file, run_id):
 def trigger_and_wait(workflow_file):
     """Trigger a workflow and wait for it. Returns (workflow_file, run_id|None).
     One job failing doesn't take away what the others made: the run counts
-    either way, and what's missing is reported one by one."""
+    either way, so that all that's missing is reported at once."""
     run_id = trigger_workflow(workflow_file)
     if run_id is not None:
         wait_for_run(workflow_file, run_id)
@@ -145,13 +145,14 @@ def download_artifact(run_id, artifact_name, dest_dir, flatten=False):
                "--name", artifact_name, "--dir", tmp)
         if r.returncode != 0:
             # shows on the run's page on GitHub, not only in the log
-            log(f"::warning::{artifact_name} is not in this release: {r.stderr.strip()[:120]}")
-            return
+            log(f"::error::{artifact_name} is missing: {r.stderr.strip()[:120]}")
+            return False
         for f in Path(tmp).rglob("*"):
             if f.is_file():
                 shutil.copy2(f, dest_dir / f.name)
         files = [f.name for f in dest_dir.iterdir() if f.is_file()]
         log(f"  {artifact_name}: {files}")
+    return True
 
 def download_all_artifacts(run_ids):
     """Download all artifacts from completed runs in parallel."""
@@ -183,8 +184,12 @@ def download_all_artifacts(run_ids):
     log(f"\nDownloading {len(tasks)} artifact(s) in parallel…")
     with ThreadPoolExecutor(max_workers=max(len(tasks), 1)) as ex:
         futures = [ex.submit(download_artifact, *t) for t in tasks]
-        for f in as_completed(futures):
-            f.result()
+        done = [f.result() for f in futures]
+    # A missing piece is usually code that doesn't compile on that platform, and
+    # then it doesn't compile on people's computers either. If GitHub just had
+    # no machine free, run the release job again.
+    if len(tasks) < 10 or not all(done):
+        log("  ERROR: the release isn't complete; not building the zips"); sys.exit(1)
 
     # Distribute linux-ts-native staging files to their final destinations
     staging = root / "_linux_ts_staging"
