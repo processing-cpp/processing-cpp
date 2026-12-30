@@ -91,15 +91,18 @@ public class CppBuild {
     String  gpp       = findGpp(isWindows);
 
     String stdOverride = (listener instanceof CppEditor ce) ? ce.getSelectedCppStd() : null;
+    boolean lp = useLibProcessing();
+    File engine = engineCacheDir(runtimeDir, lp);
+    if (!engineIsCurrent(runtimeDir, engine)) prepareEngine(gpp, lp, listener);
     List<String> cmd = buildCommand(gpp, sketchSrc, binary, isWindows, isMac, stdOverride);
-    ProcessBuilder pb = toolchainEnv(new ProcessBuilder(cmd));
-    pb.redirectErrorStream(true);
-    pb.directory(buildDir);
-    pb.environment().put("PROCESSING_SKETCH_PATH", sketch.getFolder().getAbsolutePath());
-    Process proc = pb.start();
-
-    String output = new String(proc.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
-    int exit = proc.waitFor();
+    StringBuilder log = new StringBuilder();
+    int exit = runCompiler(cmd, log);
+    if (exit != 0 && engineDoesNotFit(log) && refitted.add(engine.getPath())) {
+      new File(engine, "Processing.o").delete();
+      prepareEngine(gpp, lp, listener);
+      exit = runCompiler(cmd, log);
+    }
+    String output = log.toString();
     if (exit != 0) {
       // the first error decides what the status bar says; the ones after it often follow from it
       CppErrors.Spot spot = CppErrors.diagnose(joinedSource, output);
@@ -126,9 +129,41 @@ public class CppBuild {
     }
     for (String line : output.split("\n")) printDiagnostic(withTabNames(line));   // warnings
 
-    copyRuntimeAssets(binary, isWindows, isMac);
+    if (isMac) {
+      unquarantine(new File(runtimeDir.getParentFile(), "libs"));
+      if (useLibProcessing()) fixMacLibraryPath(binary, new File(libProcessingLibDir(), lpLibName()));
+    }
+    copyRuntimeAssets(binary, isWindows);
     listener.statusNotice("Built: " + binary.getName());
     return binary;
+  }
+
+  private int runCompiler(List<String> cmd, StringBuilder log) throws Exception {
+    ProcessBuilder pb = toolchainEnv(new ProcessBuilder(cmd));
+    pb.redirectErrorStream(true);
+    pb.directory(buildDir);
+    pb.environment().put("PROCESSING_SKETCH_PATH", sketch.getFolder().getAbsolutePath());
+    Process proc = pb.start();
+    log.setLength(0);
+    log.append(new String(proc.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+    return proc.waitFor();
+  }
+
+  /**
+   * The release's Processing.o was made by one g++, and another one may not be able to link
+   * it: an older one lacks functions it uses, and Windows has two kinds of C library.
+   */
+  static boolean engineDoesNotFit(CharSequence compilerOutput) {
+    return ENGINE_MISFIT.matcher(compilerOutput).find();
+  }
+  private static final Pattern ENGINE_MISFIT =
+      Pattern.compile("Processing(_defaults)?\\.(o|cpp):.*undefined (reference|symbol)");
+  /** Engines built again because of that, once each. */
+  private static final Set<String> refitted = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+  private void prepareEngine(String gpp, boolean lp, RunnerListener listener) throws Exception {
+    listener.statusNotice("Getting C++ Mode ready for this computer. This happens once and takes about a minute...");
+    buildEngine(gpp, runtimeDir, lp);
   }
 
   /** The sketch doesn't compile. The message is for the status bar; the console has the rest. */
@@ -270,11 +305,8 @@ public class CppBuild {
     cmd.add("-std=" + std);
     cmd.add("-O2");
 
-    // Include paths. libprocessing's header folder goes first: macOS and
-    // Windows filesystems don't tell processing.h from Processing.h, so with
-    // the runtime folder first <processing.h> would find Processing.h.
-    if (useLibProcessing())
-      for (File inc : libProcessingIncludes()) { cmd.add("-I"); cmd.add(inc.getAbsolutePath()); }
+    // Not libprocessing's header folder: only Processing.cpp needs it, and Windows and
+    // macOS don't tell processing.h from Processing.h, so a sketch would get the wrong one.
     cmd.add("-I"); cmd.add(runtimeDir.getAbsolutePath());
     File bundledInc = new File(runtimeDir.getParentFile(), "libs/include");
     if (bundledInc.exists()) { cmd.add("-I"); cmd.add(bundledInc.getAbsolutePath()); }
@@ -289,7 +321,6 @@ public class CppBuild {
     File cacheDir    = engineCacheDir(runtimeDir, lp);
     File processingO = new File(cacheDir, "Processing.o");
     File defaultsO   = new File(cacheDir, "Processing_defaults.o");
-    if (lp && !engineIsCurrent(runtimeDir, cacheDir)) buildEngine(gpp, runtimeDir, true);
 
     cmd.add(src.getAbsolutePath());
     if (processingO.exists()) cmd.add(processingO.getAbsolutePath());
@@ -300,9 +331,9 @@ public class CppBuild {
     // Platform link flags. After the objects: Ubuntu's g++ links with
     // --as-needed, which drops a library that nothing before it uses.
     if (isWindows) {
-      addWindowsLinkFlags(cmd);
+      addWindowsLinkFlags(cmd, runtimeDir);
     } else if (isMac) {
-      addMacLinkFlags(cmd);
+      addMacLinkFlags(cmd, runtimeDir);
     } else {
       addLinuxLinkFlags(cmd);
     }
@@ -322,11 +353,13 @@ public class CppBuild {
       cmd.add("-L" + libDir.getAbsolutePath());
       if (lpOs.contains("win")) {
         File dll = new File(libDir, lpLibName());
-        java.nio.file.Files.copy(dll.toPath(), new File(binary.getAbsoluteFile().getParentFile(), dll.getName()).toPath(),
+        File nextToExe = binary.getAbsoluteFile().getParentFile();
+        java.nio.file.Files.copy(dll.toPath(), new File(nextToExe, dll.getName()).toPath(),
                                  java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        copyVcRuntime(nextToExe);
       } else {
         cmd.add("-Wl,-rpath," + libDir.getAbsolutePath());
-        cmd.add(lpOs.contains("mac") ? "-Wl,-rpath,@executable_path" : "-Wl,-rpath,$ORIGIN");
+        if (!lpOs.contains("mac")) cmd.add("-Wl,-rpath,$ORIGIN");
       }
       cmd.add("-lprocessing");
     }
@@ -514,12 +547,76 @@ public class CppBuild {
   private static final Object ENGINE_LOCK = new Object();
   static volatile Process engineBuild = null;
 
-  private static void addWindowsLinkFlags(List<String> cmd) {
+  static final String[] GCC_DLLS = {"libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"};
+
+  /** processing.dll needs Microsoft's runtime, which not every Windows has. Java brings a copy. */
+  static void copyVcRuntime(File dir) {
+    File dll = new File(System.getProperty("java.home"), "bin/vcruntime140.dll");
+    if (dll.isFile())
+      try { Files.copy(dll.toPath(), new File(dir, dll.getName()).toPath(), StandardCopyOption.REPLACE_EXISTING); }
+      catch (Exception ignored) {}    // Windows may have its own
+  }
+
+  /** GLFW and GLEW come with the mode; a compiler doesn't look in its folder by itself. */
+  static File bundledLibs(File runtimeDir, String platform) {
+    return new File(runtimeDir.getParentFile(), "libs/" + platform);
+  }
+
+  private static void addWindowsLinkFlags(List<String> cmd, File runtimeDir) {
+    cmd.add("-L" + bundledLibs(runtimeDir, "windows-x64").getAbsolutePath());
     cmd.addAll(List.of("-lglfw3", "-lglew32", "-lopengl32", "-lgdi32",
         "-lwinmm", "-mwindows", "-DGLEW_STATIC"));
   }
 
-  private static void addMacLinkFlags(List<String> cmd) {
+  /** -L and -rpath for GLFW and GLEW on a Mac: the mode's own, or else Homebrew's. An export has them next to it. */
+  static void addMacLibDirs(List<String> cmd, File runtimeDir, boolean export) {
+    File own = bundledLibs(runtimeDir, "macos");
+    if (new File(own, "libglfw.dylib").isFile() && new File(own, "libGLEW.dylib").isFile()) {
+      cmd.add("-L" + own.getAbsolutePath());
+      if (!export) cmd.add("-Wl,-rpath," + own.getAbsolutePath());
+    } else {
+      for (String brew : new String[]{"/opt/homebrew", "/usr/local"})
+        for (String d : new String[]{"/lib", "/opt/glfw/lib", "/opt/glew/lib"})
+          if (new File(brew + d).isDirectory()) cmd.add("-L" + brew + d);
+    }
+    cmd.add("-Wl,-rpath,@executable_path");
+  }
+
+  /** macOS refuses libraries from a zip that a browser downloaded until this mark is gone. */
+  private static void unquarantine(File libs) {
+    try {
+      new ProcessBuilder("xattr", "-dr", "com.apple.quarantine", libs.getAbsolutePath())
+          .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start().waitFor();
+    } catch (Exception ignored) {}
+  }
+
+  /**
+   * libprocessing.dylib calls itself by its path on the machine that built it, and a
+   * program linked with it looks for it there. Point the program to @rpath instead.
+   */
+  private static void fixMacLibraryPath(File binary, File dylib) throws Exception {
+    Process p = new ProcessBuilder("otool", "-D", dylib.getAbsolutePath()).redirectErrorStream(true).start();
+    String[] out = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).trim().split("\n");
+    p.waitFor();
+    String id = out[out.length - 1].trim();
+    if (!id.endsWith("/" + dylib.getName()) || id.startsWith("@rpath/")) return;
+    p = new ProcessBuilder("install_name_tool", "-change", id, "@rpath/" + dylib.getName(), binary.getAbsolutePath())
+        .redirectErrorStream(true).start();
+    String log = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+    if (p.waitFor() != 0) throw new Exception("Could not point the sketch to libprocessing: " + log.trim());
+    signForMac(binary);
+  }
+
+  /** Apple Silicon only starts signed code, and a changed file's signature is no longer right. */
+  static void signForMac(File file) {
+    try {
+      new ProcessBuilder("codesign", "--force", "--sign", "-", file.getAbsolutePath())
+          .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start().waitFor();
+    } catch (Exception ignored) {}
+  }
+
+  private static void addMacLinkFlags(List<String> cmd, File runtimeDir) {
+    addMacLibDirs(cmd, runtimeDir, false);
     cmd.addAll(List.of(
         "-framework", "OpenGL",
         "-framework", "Cocoa",
@@ -605,7 +702,7 @@ public class CppBuild {
 
   // ── Runtime asset copying ─────────────────────────────────────────────────
 
-  private void copyRuntimeAssets(File binary, boolean isWindows, boolean isMac)
+  private void copyRuntimeAssets(File binary, boolean isWindows)
       throws Exception {
     File sketchFolder = sketch.getFolder();
 
@@ -616,30 +713,18 @@ public class CppBuild {
       if (!dest.exists()) Files.copy(font.toPath(), dest.toPath());
     }
 
-    // macOS: copy bundled dylibs so the binary can find them at runtime
-    if (isMac) {
-      File macLibsDir = new File(runtimeDir.getParentFile(), "libs/macos");
-      if (macLibsDir.exists()) {
-        File[] dylibs = macLibsDir.listFiles((d, n) -> n.endsWith(".dylib"));
-        if (dylibs != null) {
-          for (File dylib : dylibs) {
-            for (File destDir : new File[]{new File(binary.getParent()), sketchFolder}) {
-              try {
-                Files.copy(dylib.toPath(), new File(destDir, dylib.getName()).toPath(),
-                    StandardCopyOption.REPLACE_EXISTING);
-              } catch (Exception ignored) {}
-            }
-          }
-        }
-      }
-    }
-
     // Windows: copy bundled DLLs
     if (isWindows) {
       File bundledDir = new File(runtimeDir.getParentFile(), "libs/windows-x64");
       if (bundledDir.exists()) {
         File binaryDir = new File(binary.getParent());
         binaryDir.mkdirs();
+        // g++'s own DLLs from its folder first: they have to be the ones it builds for
+        for (String n : GCC_DLLS) {
+          File dll = new File(new File(findGpp(true)).getParentFile(), n);
+          if (dll.isFile())
+            try { Files.copy(dll.toPath(), new File(binaryDir, n).toPath(), StandardCopyOption.REPLACE_EXISTING); } catch (Exception ignored) {}
+        }
         File[] dlls = bundledDir.listFiles((d, n) -> n.endsWith(".dll"));
         if (dlls != null) {
           for (File dll : dlls) {

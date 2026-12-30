@@ -85,6 +85,9 @@ final class CppPch {
     File tmp = null;
     try {
       Files.createDirectories(dir.toPath());
+      // what quitting Processing in the middle of this left behind
+      File[] left = dir.listFiles((d, n) -> n.endsWith(".tmp"));
+      if (left != null) for (File f : left) if (System.currentTimeMillis() - f.lastModified() > 600_000) f.delete();
       tmp = File.createTempFile("making", ".tmp", dir);
       List<String> cmd = new ArrayList<>(List.of(gpp));
       cmd.addAll(flags);
@@ -108,7 +111,8 @@ final class CppPch {
     if (all == null || all.length <= KEEP) return;
     Arrays.sort(all, Comparator.comparingLong(File::lastModified).reversed());
     for (int i = KEEP; i < all.length; i++) {
-      new File(all[i], "Processing.h.gch").delete();
+      File[] files = all[i].listFiles();
+      if (files != null) for (File f : files) f.delete();
       all[i].delete();     // only when nothing else is in it
     }
   }

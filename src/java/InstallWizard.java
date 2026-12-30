@@ -470,7 +470,7 @@ public class InstallWizard {
       if (cancelled.get()) return false;
       Process pacProc = new ProcessBuilder(
           pacman, "-S", "--noconfirm", "--needed", "--overwrite=*",
-          "mingw-w64-x86_64-gcc", "mingw-w64-x86_64-glfw", "mingw-w64-x86_64-glew")
+          "mingw-w64-x86_64-gcc")   // GLFW and GLEW come with the mode
         .redirectErrorStream(true).start();
       streamToLog(pacProc);
       int code = pacProc.waitFor();

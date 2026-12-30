@@ -86,22 +86,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The same g++ that the mode installs on people's computers (WINLIBS_URL in
+      # InstallWizard.java): objects from a newer one don't link with it. MSYS2 always has
+      # the newest, and made a Processing.o that nobody with WinLibs could use.
       - name: Install MinGW
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          # only the compiler: MSYS2 has no GLFW for MINGW64 anymore, and the
-          # headers in libs/include are what Processing uses to compile too
-          install: mingw-w64-x86_64-gcc
+        shell: bash
+        run: |
+          curl -fL --retry 5 -o winlibs.zip https://github.com/brechtsanders/winlibs_mingw/releases/download/14.2.0posix-19.1.1-12.0.0-ucrt-r2/winlibs-x86_64-posix-seh-gcc-14.2.0-mingw-w64ucrt-12.0.0-r2.zip
+          unzip -q winlibs.zip -d winlibs
+          cygpath -w "$PWD/winlibs/mingw64/bin" >> "$GITHUB_PATH"
 
       - name: Bundle gcc runtime DLLs
-        shell: msys2 {0}
+        shell: bash
         run: |
+          g++ --version
           mkdir -p libs/windows-x64
-          cp /mingw64/bin/libgcc_s_seh-1.dll libs/windows-x64/
-          cp /mingw64/bin/libstdc++-6.dll libs/windows-x64/
-          cp /mingw64/bin/libwinpthread-1.dll libs/windows-x64/
-          cp /mingw64/bin/libssp-0.dll libs/windows-x64/ || true
+          for d in libgcc_s_seh-1 libstdc++-6 libwinpthread-1; do cp winlibs/mingw64/bin/$d.dll libs/windows-x64/; done
       - name: Upload gcc runtime DLLs
         uses: actions/upload-artifact@v4
         with:
@@ -109,7 +109,7 @@ jobs:
           path: libs/windows-x64/*.dll
           retention-days: 90
       - name: Build cache
-        shell: msys2 {0}
+        shell: bash
         run: |
           mkdir -p cache/windows-x64
           # Download GLEW 2.3.1 headers to match bundled DLL
@@ -140,7 +140,7 @@ jobs:
       # Its folder goes first: macOS and Windows don't tell processing.h from
       # src/Processing.h, so with src first <processing.h> finds the wrong file.
       - name: Build libprocessing cache
-        shell: msys2 {0}
+        shell: bash
         run: |
           D=cache/windows-x64-libprocessing; mkdir -p "$D"
           H=libs/windows-x64/libprocessing/include

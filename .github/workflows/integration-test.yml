@@ -32,7 +32,7 @@ jobs:
           PDE
           java -cp mode/CppMode.jar processing.mode.cpp.CppCLI < /tmp/test.pde > /tmp/out.cpp
           grep -q "namespace Processing" /tmp/out.cpp || (echo "FAIL: no namespace" && exit 1)
-          grep -q "_PSketch" /tmp/out.cpp || (echo "FAIL: no _PSketch" && exit 1)
+          grep -q "struct PSketch" /tmp/out.cpp || (echo "FAIL: no PSketch" && exit 1)
           echo "CppCLI: PASS"
 
       - name: Test g++ compilation

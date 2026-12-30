@@ -96,6 +96,13 @@ struct Checks : public PApplet {
         ps.setFill(color(0, 255, 0)); CHECK(ps.fillG, 1.0f); ps.setFill(false); CHECK(ps.hasFill, false);
         ps.setStroke(0xFF0000FFu); CHECK(ps.strokeB, 1.0f); CHECK(ps.hasStroke, true);
     }
+    // createShape() takes the sketch's fill and stroke, like Java
+    {
+        colorMode(RGB, 255); stroke(255, 0, 0); strokeWeight(3); noFill();
+        PShape s = createShape(); CHECK(s.hasStroke, true); CHECK(s.strokeR, 1.0f); CHECK(s.strokeW, 3.0f); CHECK(s.hasFill, false);
+        noStroke(); fill(0, 255, 0); PShape t = createShape(); CHECK(t.hasStroke, false); CHECK(t.fillG, 1.0f);
+        sphereDetail(1); CHECK(sphereRes, 3); CHECK(sphereResV, 2); sphereDetail(12, 8); CHECK(sphereRes, 12); CHECK(sphereResV, 8);
+    }
     // random() and noise() after a seed: the numbers are the ones Java Processing 4.4.4 gives
     {
         randomSeed(42); CHECK(random(10), 7.2756367f); CHECK(random(-5, 5), -4.453348f);

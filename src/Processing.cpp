@@ -87,9 +87,7 @@ template<class... A> inline uint64_t processing_no_fill(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_no_stroke(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_ortho(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_perspective(A&&...) { return 0; }
-template<class... A> inline uint64_t processing_pop_matrix(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_pop_style(A&&...) { return 0; }
-template<class... A> inline uint64_t processing_push_matrix(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_push_style(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_rect_mode(A&&...) { return 0; }
 template<class... A> inline uint64_t processing_reset_material(A&&...) { return 0; }
@@ -860,6 +858,87 @@ void PApplet::applyFill() {
     glApplyBlend(g_glBlendMode);
 }
 
+static PGraphics* g_glPg = nullptr;  // the buffer between beginDraw() and endDraw()
+static bool glIs3D(PApplet* a) { return g_glPg ? g_glPg->is3D : a->defaultP3D; }
+// Outlines wider than a pixel, for the shapes that used to draw them with glLineWidth(): OpenGL leaves
+// gaps between wide lines, and browsers and some drivers have none at all. In 2D they are made of
+// triangles, with strokeCap() and strokeJoin(). Use like glBegin(), glVertex3f() and glEnd().
+static struct { bool on = false; GLenum mode = 0; float w = 1; int cap = 0, join = 0; bool clear = false; ::std::vector<::std::array<float, 3>> p; } g_wide;
+static void strokeBegin(PApplet* a, GLenum mode, float w, float alpha) {
+    g_wide.on = w > 1 && !glIs3D(a);
+    if (!g_wide.on) { glLineWidth(w); glBegin(mode); return; }
+    g_wide.mode = mode; g_wide.w = w; g_wide.cap = a->currentStrokeCap; g_wide.join = a->currentStrokeJoin;
+    g_wide.clear = alpha < 1; g_wide.p.clear();
+}
+static void strokeBegin(PApplet* a, GLenum mode) { strokeBegin(a, mode, a->strokeW, a->strokeA); }
+static void strokeVertex(float x, float y, float z = 0) {
+    if (g_wide.on) g_wide.p.push_back({x, y, z}); else glVertex3f(x, y, z);
+}
+static void wideLine(::std::vector<::std::array<float, 3>> p, bool closed, ::std::vector<::std::array<float, 3>>& out) {
+    const float r = g_wide.w * 0.5f;
+    p.erase(::std::unique(p.begin(), p.end(), [](const auto& a, const auto& b) { return ::std::hypot(a[0] - b[0], a[1] - b[1]) < 1e-4f; }), p.end());
+    while (closed && p.size() > 1 && ::std::hypot(p[0][0] - p.back()[0], p[0][1] - p.back()[1]) < 1e-4f) p.pop_back();
+    const int n = (int)p.size(), segs = closed && n > 2 ? n : n - 1;
+    if (n < 2) return;
+    auto tri = [&](const ::std::array<float, 3>& c, float x1, float y1, float x2, float y2) {
+        out.push_back(c); out.push_back({c[0] + x1, c[1] + y1, c[2]}); out.push_back({c[0] + x2, c[1] + y2, c[2]}); };
+    auto fan = [&](const ::std::array<float, 3>& c, float from, float turn) {
+        const int k = ::std::max(1, (int)::std::ceil(::std::fabs(turn) * ::std::max(2.0f, ::std::sqrt(r) * 1.5f)));
+        for (int i = 0; i < k; i++) { const float a = from + turn * i / k, b = from + turn * (i + 1) / k;
+            tri(c, r * ::std::cos(a), r * ::std::sin(a), r * ::std::cos(b), r * ::std::sin(b)); } };
+    ::std::vector<::std::array<float, 2>> d(segs);  // which way each piece goes
+    for (int i = 0; i < segs; i++) {
+        const auto &a = p[i], &b = p[(i + 1) % n];
+        const float l = ::std::hypot(b[0] - a[0], b[1] - a[1]);
+        d[i] = {(b[0] - a[0]) / l, (b[1] - a[1]) / l};
+    }
+    const bool open = segs < n;
+    for (int i = 0; i < segs; i++) {
+        auto a = p[i], b = p[(i + 1) % n];
+        const float x = d[i][0] * r, y = d[i][1] * r;
+        if (open && g_wide.cap == PROJECT) {
+            if (i == 0)        { a[0] -= x; a[1] -= y; }
+            if (i == segs - 1) { b[0] += x; b[1] += y; }
+        }
+        const ::std::array<float, 3> q[4] = {{a[0] - y, a[1] + x, a[2]}, {b[0] - y, b[1] + x, b[2]}, {b[0] + y, b[1] - x, b[2]}, {a[0] + y, a[1] - x, a[2]}};
+        for (int k : {0, 1, 2, 0, 2, 3}) out.push_back(q[k]);
+        if (open && i == segs - 1) break;
+        // the corner to the next piece, filled on its outer side
+        const auto& e = d[(i + 1) % segs];
+        const float cross = d[i][0] * e[1] - d[i][1] * e[0], dot = d[i][0] * e[0] + d[i][1] * e[1], side = cross > 0 ? 1.0f : -1.0f;
+        if (cross == 0 && dot > 0) continue;
+        const float n0[2] = {d[i][1] * side * r, -d[i][0] * side * r}, n1[2] = {e[1] * side * r, -e[0] * side * r};
+        const auto& c = p[(i + 1) % n];
+        if (g_wide.join == ROUND) fan(c, ::std::atan2(n0[1], n0[0]), side * ::std::acos(::std::max(-1.0f, ::std::min(1.0f, dot))));
+        else {
+            tri(c, n0[0], n0[1], n1[0], n1[1]);
+            if ((g_wide.join == MITER || dot > 0.9f) && 1 + dot > 2.0f / 16) {  // up to four times the weight, as in Java
+                const float k = 1 / (1 + dot), m[2] = {(n0[0] + n1[0]) * k, (n0[1] + n1[1]) * k};
+                out.push_back({c[0] + n0[0], c[1] + n0[1], c[2]}); out.push_back({c[0] + m[0], c[1] + m[1], c[2]}); out.push_back({c[0] + n1[0], c[1] + n1[1], c[2]});
+            }
+        }
+    }
+    if (open && g_wide.cap == ROUND) {
+        fan(p[0], ::std::atan2(d[0][0], -d[0][1]), PI);
+        fan(p[n - 1], ::std::atan2(-d[segs - 1][0], d[segs - 1][1]), PI);
+    }
+}
+static void strokeEnd() {
+    if (!g_wide.on) { glEnd(); return; }
+    g_wide.on = false;
+    ::std::vector<::std::array<float, 3>> t;
+    if (g_wide.mode == GL_LINES) for (size_t i = 0; i + 1 < g_wide.p.size(); i += 2) wideLine({g_wide.p[i], g_wide.p[i + 1]}, false, t);
+    else wideLine(g_wide.p, g_wide.mode == GL_LINE_LOOP, t);
+    if (t.empty()) return;
+    auto draw = [&] { glBegin(GL_TRIANGLES); for (const auto& v : t) glVertex3f(v[0], v[1], v[2]); glEnd(); };
+    if (g_wide.clear) {  // see-through: every pixel once, though the pieces overlap
+        glEnable(GL_STENCIL_TEST); glClearStencil(0); glClear(GL_STENCIL_BUFFER_BIT);
+        glStencilFunc(GL_EQUAL, 0, 0xFF); glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
+        draw();
+        glDisable(GL_STENCIL_TEST);
+    } else draw();
+}
+
 // Temporarily suspend lighting so stroke lines/points render with their exact
 // colour. Processing Java does the same -- strokes are never affected by lights.
 void PApplet::applyStroke() {
@@ -980,17 +1059,16 @@ void PApplet::drawEllipseGeom(float cx,float cy,float rx,float ry,
         glEnd();
     }
     if(doStroke){
-        applyStroke();glLineWidth(strokeW);
-        if(isFullCircle){
-            glBegin(GL_LINE_LOOP);
+        applyStroke();if(isFullCircle){
+            strokeBegin(this, GL_LINE_LOOP);
         } else {
-            glBegin(GL_LINE_STRIP);
+            strokeBegin(this, GL_LINE_STRIP);
         }
         for(int i=0;i<=segs;i++){
             float a=sa+range*i/segs;
-            glVertex2f(cx+rx*::std::cos(a),cy+ry*::std::sin(a));
+            strokeVertex(cx+rx*::std::cos(a),cy+ry*::std::sin(a));
         }
-        glEnd();
+        strokeEnd();
     }
 }
 
@@ -1446,16 +1524,18 @@ void PApplet::stroke(float r,float g,float b)          {setStrokeFromColor(makeC
 void PApplet::stroke(color c)                       {setStrokeFromColor(c);}
 void PApplet::noStroke()                            {doStroke=false; if(_backend) _backend->no_stroke();}
 void PApplet::strokeWeight(float w)                 {strokeW=w; if(_backend) _backend->stroke_weight(w);}
+static inline uint8_t lpCap(int m)  { return m == SQUARE ? 1 : m == PROJECT ? 2 : 0; }  // libprocessing's numbers aren't Java's
+static inline uint8_t lpJoin(int m) { return m == MITER ? 1 : m == BEVEL ? 2 : 0; }
 void PApplet::strokeCap(int mode) {
     currentStrokeCap = mode;
-    if(_backend){processing_set_stroke_cap(_backend->graphics_id(),(uint8_t)mode);return;}
+    if(_backend){processing_set_stroke_cap(_backend->graphics_id(),lpCap(mode));return;}
     // ROUND cap: enable line smoothing; SQUARE/PROJECT: disable
     if(mode==ROUND) { glEnable(GL_LINE_SMOOTH); glHint(GL_LINE_SMOOTH_HINT,GL_NICEST); }
     else { glDisable(GL_LINE_SMOOTH); }
 }
 void PApplet::strokeJoin(int mode) {
     currentStrokeJoin = mode;
-    if(_backend) processing_set_stroke_join(_backend->graphics_id(),(uint8_t)mode);
+    if(_backend) processing_set_stroke_join(_backend->graphics_id(),lpJoin(mode));
 }
 
 // =============================================================================
@@ -1648,17 +1728,17 @@ void PApplet::arc(float cx, float cy, float w, float h, float startAngle, float 
     // Stroke
     if (doStroke) {
         applyStroke();
-        glBegin(GL_LINE_STRIP);
-        if (mode == PIE) { glVertex2f(cx, cy); }
+        strokeBegin(this, GL_LINE_STRIP);
+        if (mode == PIE) { strokeVertex(cx, cy); }
         for (int i = 0; i <= steps; i++) {
             float a = startAngle + i * da;
-            glVertex2f(cx + rx * ::std::cos(a), cy + ry * ::std::sin(a));
+            strokeVertex(cx + rx * ::std::cos(a), cy + ry * ::std::sin(a));
         }
-        if (mode == PIE)   { glVertex2f(cx, cy); }
+        if (mode == PIE)   { strokeVertex(cx, cy); }
         else if (mode == CHORD) { // close the chord line
-            glVertex2f(cx + rx * ::std::cos(startAngle), cy + ry * ::std::sin(startAngle));
+            strokeVertex(cx + rx * ::std::cos(startAngle), cy + ry * ::std::sin(startAngle));
         }
-        glEnd();
+        strokeEnd();
     }
 }
 void PApplet::rect(float x, float y, float w, float h) {
@@ -1697,6 +1777,13 @@ void PApplet::rect(float x, float y, float w, float h) {
         // matching real Processing's approach -- fixes both: correct
         // centering AND clean mitered corners via overlapping quads.
         applyStroke();
+        if (strokeW > 1 && currentStrokeJoin != MITER && !glIs3D(this)) {
+            strokeBegin(this, GL_LINE_LOOP);
+            strokeVertex(x, y); strokeVertex(x + w, y); strokeVertex(x + w, y + h); strokeVertex(x, y + h);
+            strokeEnd();
+            restoreLighting();
+            return;
+        }
         float half = strokeW * 0.5f;
         float xo = x - half, yo = y - half;       // outer edge
         float xi = x + half, yi = y + half;       // inner edge (top-left side)
@@ -1737,7 +1824,7 @@ void PApplet::rect(float x, float y, float w, float h, float r) {
     auto corner = [&](float cx, float cy, float sa, float ea) {
         for (int i = 0; i <= cornerSegs; i++) {
             float a = sa + (ea - sa) * i / cornerSegs;
-            glVertex2f(cx + r * ::std::cos(a), cy + r * ::std::sin(a));
+            strokeVertex(cx + r * ::std::cos(a), cy + r * ::std::sin(a));
         }
     };
 
@@ -1758,13 +1845,12 @@ void PApplet::rect(float x, float y, float w, float h, float r) {
 
     if (doStroke) {
         applyStroke();
-        glLineWidth(strokeW);
-        glBegin(GL_LINE_LOOP);
+        strokeBegin(this, GL_LINE_LOOP);
             corner(x + r,     y + r,     PI,           PI + HALF_PI);
             corner(x + w - r, y + r,     PI + HALF_PI, TWO_PI      );
             corner(x + w - r, y + h - r, 0,            HALF_PI     );
             corner(x + r,     y + h - r, HALF_PI,      PI          );
-        glEnd();
+        strokeEnd();
     }
 }
 void PApplet::rect(float x,float y,float w,float h,float tl,float tr,float br,float bl){
@@ -1797,12 +1883,11 @@ void PApplet::triangle(float x1, float y1, float x2, float y2, float x3, float y
     }
     if (doStroke) {
         applyStroke();
-        glLineWidth(strokeW);
-        glBegin(GL_LINE_LOOP);
-            glVertex2f(x1, y1);
-            glVertex2f(x2, y2);
-            glVertex2f(x3, y3);
-        glEnd();
+        strokeBegin(this, GL_LINE_LOOP);
+            strokeVertex(x1, y1);
+            strokeVertex(x2, y2);
+            strokeVertex(x3, y3);
+        strokeEnd();
         restoreLighting();
     }
 }
@@ -1829,13 +1914,12 @@ void PApplet::quad(float x1, float y1, float x2, float y2,
     }
     if (doStroke) {
         applyStroke();
-        glLineWidth(strokeW);
-        glBegin(GL_LINE_LOOP);
-            glVertex2f(x1, y1);
-            glVertex2f(x2, y2);
-            glVertex2f(x3, y3);
-            glVertex2f(x4, y4);
-        glEnd();
+        strokeBegin(this, GL_LINE_LOOP);
+            strokeVertex(x1, y1);
+            strokeVertex(x2, y2);
+            strokeVertex(x3, y3);
+            strokeVertex(x4, y4);
+        strokeEnd();
         restoreLighting();
     }
 }
@@ -1847,8 +1931,8 @@ void PApplet::quad(float x1, float y1, float x2, float y2,
 void PApplet::rotateX(float a){if(_backend){_backend->rotate_x(a);return;}glRotatef(a*180.0f/PI,1,0,0);}
 void PApplet::rotateY(float a){if(_backend){_backend->rotate_y(a);return;}glRotatef(a*180.0f/PI,0,1,0);}
 void PApplet::rotateZ(float a){if(_backend){_backend->rotate_z(a);return;}glRotatef(a*180.0f/PI,0,0,1);}
-void PApplet::sphereDetail(int r){sphereRes=r; if(_backend) _backend->sphereDetail(r, r);}  /* cppmode-spheredetail */
-void PApplet::sphereDetail(int u, int v){sphereRes=u; if(_backend) _backend->sphereDetail(u, v);}
+void PApplet::sphereDetail(int r){sphereDetail(r, r);}
+void PApplet::sphereDetail(int u, int v){sphereRes=::std::max(u,3); sphereResV=::std::max(v,2); if(_backend) _backend->sphereDetail(sphereRes, sphereResV);}
 
 // =============================================================================
 // PHONG SHADING SHADER
@@ -1887,12 +1971,16 @@ void main(){
 varying vec3 vN;
 varying vec3 vP;
 uniform int uNumLights;
+uniform bool uOwnAmbient;
 uniform float uLightConc[8];
 uniform float uLightCutCos[8];
 void main(){
     vec3 N = normalize(vN);
     vec3 V = normalize(-vP);
-    vec3 col = gl_FrontMaterial.ambient.rgb * gl_LightModel.ambient.rgb;
+    // The fill color, until ambient(). Some drivers don't keep gl_FrontMaterial in step with
+    // glColorMaterial() for shaders, so it only counts once ambient() has set it
+    vec3 amb = uOwnAmbient ? gl_FrontMaterial.ambient.rgb : gl_Color.rgb;
+    vec3 col = amb * gl_LightModel.ambient.rgb;
     for(int i=0;i<8;i++){
         if(i>=uNumLights) break;
         vec4 lp = gl_LightSource[i].position;
@@ -1911,7 +1999,7 @@ void main(){
             spotAtten /= max(gl_LightSource[i].constantAttenuation
                 + dist * (gl_LightSource[i].linearAttenuation + dist * gl_LightSource[i].quadraticAttenuation), 0.0001);
         }
-        col += gl_FrontMaterial.ambient.rgb * gl_LightSource[i].ambient.rgb * spotAtten;
+        col += amb * gl_LightSource[i].ambient.rgb * spotAtten;
         float d = max(dot(N, L), 0.0);
         col += gl_Color.rgb * gl_LightSource[i].diffuse.rgb * d * spotAtten;
         vec3 H = normalize(L + V);
@@ -1987,8 +2075,8 @@ void PApplet::box(float bw,float bh,float bd){
     }
 }
 void PApplet::sphere(float r){
-    if(_backend){if(lpSeeThrough())lpSeeThroughSphere(r,::std::max(sphereRes,3),::std::max(sphereRes,2));else if(doFill){lpLitSolid(true);_backend->sphere(r);lpLitSolid(false);}lpStrokeSphere(r,::std::max(sphereRes,3),::std::max(sphereRes,2));return;}
-    int stacks=sphereRes, slices=sphereRes;
+    if(_backend){if(lpSeeThrough())lpSeeThroughSphere(r,sphereRes,sphereResV);else if(doFill){lpLitSolid(true);_backend->sphere(r);lpLitSolid(false);}lpStrokeSphere(r,sphereRes,sphereResV);return;}
+    int stacks=sphereResV, slices=sphereRes;
     if(doFill){
         // Use Phong (per-pixel) shading when lighting is on for smooth highlights
         bool usePhong = lightsEnabled;
@@ -1998,6 +2086,8 @@ void PApplet::sphere(float r){
                 glUseProgram(phongProg);
                 GLint loc = glGetUniformLocation(phongProg, "uNumLights");
                 if (loc >= 0) glUniform1i(loc, lightIndex);
+                GLint locA = glGetUniformLocation(phongProg, "uOwnAmbient");
+                if (locA >= 0) glUniform1i(locA, g_ambientSet);
                 GLint locC = glGetUniformLocation(phongProg, "uLightConc");
                 if (locC >= 0) glUniform1fv(locC, 8, lightConcentration);
                 GLint locK = glGetUniformLocation(phongProg, "uLightCutCos");
@@ -2005,7 +2095,7 @@ void PApplet::sphere(float r){
             } else usePhong = false;
         }
         applyFill();
-        for(int i=0;i<stacks;i++){
+        for(int i=stacks-1;i>=0;i--){  // from the bottom up, as in Java: see-through spheres show it
             float a0=PI*i/stacks-HALF_PI, a1=PI*(i+1)/stacks-HALF_PI;
             for(int j=0;j<slices;j++){
                 float b0=TWO_PI*j/slices, b1=TWO_PI*(j+1)/slices;
@@ -2017,9 +2107,9 @@ void PApplet::sphere(float r){
                 // tri 1
                 glNormal3f(x10,y10,z10); glVertex3f(r*x10,r*y10,r*z10);
                 glNormal3f(x00,y00,z00); glVertex3f(r*x00,r*y00,r*z00);
-                glNormal3f(x01,y01,z01); glVertex3f(r*x01,r*y01,r*z01);
+                glNormal3f(x11,y11,z11); glVertex3f(r*x11,r*y11,r*z11);
                 // tri 2
-                glNormal3f(x10,y10,z10); glVertex3f(r*x10,r*y10,r*z10);
+                glNormal3f(x00,y00,z00); glVertex3f(r*x00,r*y00,r*z00);
                 glNormal3f(x01,y01,z01); glVertex3f(r*x01,r*y01,r*z01);
                 glNormal3f(x11,y11,z11); glVertex3f(r*x11,r*y11,r*z11);
                 glEnd();
@@ -2049,7 +2139,7 @@ void PApplet::sphere(float r){
                 // Left edge (longitude line)
                 sv(lat0,lng0); sv(lat1,lng0);
                 // Diagonal (gives the characteristic triangulated look)
-                sv(lat0,lng1); sv(lat1,lng0);
+                sv(lat0,lng0); sv(lat1,lng1);
             }
         }
         // Top latitude ring
@@ -3052,7 +3142,16 @@ void PApplet::endShape(int mode){
             bool flatJava2D = perVertex && !cppBlendsVertexColors();
             if (flatJava2D) glShadeModel(GL_FLAT);  // each primitive takes its last vertex's color
             glBegin(gm);
+#ifdef __EMSCRIPTEN__
+            // the browser has no quads: two triangles for each
+            const bool quads = shapeKind == QUADS;
+            const size_t count = quads ? shapeVerts3D.size() / 4 * 6 : shapeVerts3D.size();
+            for (size_t at = 0; at < count; at++) {
+                static constexpr size_t corner[6] = {0, 1, 2, 0, 2, 3};
+                const size_t i = quads ? at / 6 * 4 + corner[at % 6] : at;
+#else
             for (size_t i = 0; i < shapeVerts3D.size(); i++) {
+#endif
                 if (perVertex) { const auto& k = shapeCols[i]; glColor4f(k[0], k[1], k[2], k[3]); }
                 const auto& v = shapeVerts3D[i];
                 glVertex3f(v[0], v[1], v[2]);
@@ -3062,6 +3161,10 @@ void PApplet::endShape(int mode){
             if (flatJava2D) glShadeModel(GL_SMOOTH);
         }
         // POINTS and LINES use stroke color drawn directly
+        if((shapeKind == POINTS || shapeKind == LINES) && !doStroke){
+            inShape=false; shape3D=false; shapeVerts.clear(); shapeVerts3D.clear(); shapeCols.clear();
+            return;
+        }
         if(shapeKind == POINTS){
             applyStroke();
             glPointSize(strokeW);
@@ -3073,77 +3176,75 @@ void PApplet::endShape(int mode){
             return;
         }
         if(shapeKind == LINES){
-            applyStroke(); glLineWidth(strokeW);
-            glBegin(GL_LINES);
-            for(auto& v : shapeVerts3D) glVertex3f(v[0], v[1], v[2]);
-            glEnd();
+            applyStroke(); strokeBegin(this, GL_LINES);
+            for(auto& v : shapeVerts3D) strokeVertex(v[0], v[1], v[2]);
+            strokeEnd();
             restoreLighting();
             inShape=false; shape3D=false; shapeVerts.clear(); shapeVerts3D.clear(); shapeCols.clear();
             return;
         }
         // Draw stroke outlines -- shapeVerts was collected in vertex()
         if(doStroke && !shapeVerts.empty()){
-            applyStroke(); glLineWidth(strokeW);
-            int n=(int)shapeVerts.size();
+            applyStroke(); int n=(int)shapeVerts.size();
             // Use 3D verts for correct depth in transformed space
             auto lv=[&](int i)->::std::array<float,3>{ return shapeVerts3D[i]; };
             switch(shapeKind){
                 case TRIANGLE_STRIP:
-                    glBegin(GL_LINES);
+                    strokeBegin(this, GL_LINES);
                     for(int i=0;i+2<n;i++){
                         auto a=lv(i),b=lv(i+1),c=lv(i+2);
-                        glVertex3f(a[0],a[1],a[2]);glVertex3f(b[0],b[1],b[2]);
-                        glVertex3f(b[0],b[1],b[2]);glVertex3f(c[0],c[1],c[2]);
-                        glVertex3f(c[0],c[1],c[2]);glVertex3f(a[0],a[1],a[2]);
+                        strokeVertex(a[0],a[1],a[2]);strokeVertex(b[0],b[1],b[2]);
+                        strokeVertex(b[0],b[1],b[2]);strokeVertex(c[0],c[1],c[2]);
+                        strokeVertex(c[0],c[1],c[2]);strokeVertex(a[0],a[1],a[2]);
                     }
-                    glEnd();
+                    strokeEnd();
                     break;
                 case TRIANGLE_FAN:
-                    glBegin(GL_LINES);
+                    strokeBegin(this, GL_LINES);
                     for(int i=1;i+1<n;i++){
                         auto a=lv(0),b=lv(i),c=lv(i+1);
-                        glVertex3f(a[0],a[1],a[2]);glVertex3f(b[0],b[1],b[2]);
-                        glVertex3f(b[0],b[1],b[2]);glVertex3f(c[0],c[1],c[2]);
-                        glVertex3f(c[0],c[1],c[2]);glVertex3f(a[0],a[1],a[2]);
+                        strokeVertex(a[0],a[1],a[2]);strokeVertex(b[0],b[1],b[2]);
+                        strokeVertex(b[0],b[1],b[2]);strokeVertex(c[0],c[1],c[2]);
+                        strokeVertex(c[0],c[1],c[2]);strokeVertex(a[0],a[1],a[2]);
                     }
-                    glEnd();
+                    strokeEnd();
                     break;
                 case TRIANGLES:
-                    glBegin(GL_LINES);
+                    strokeBegin(this, GL_LINES);
                     for(int i=0;i+2<n;i+=3){
                         auto a=lv(i),b=lv(i+1),c=lv(i+2);
-                        glVertex3f(a[0],a[1],a[2]);glVertex3f(b[0],b[1],b[2]);
-                        glVertex3f(b[0],b[1],b[2]);glVertex3f(c[0],c[1],c[2]);
-                        glVertex3f(c[0],c[1],c[2]);glVertex3f(a[0],a[1],a[2]);
+                        strokeVertex(a[0],a[1],a[2]);strokeVertex(b[0],b[1],b[2]);
+                        strokeVertex(b[0],b[1],b[2]);strokeVertex(c[0],c[1],c[2]);
+                        strokeVertex(c[0],c[1],c[2]);strokeVertex(a[0],a[1],a[2]);
                     }
-                    glEnd();
+                    strokeEnd();
                     break;
                 case QUADS:
-                    glBegin(GL_LINES);
+                    strokeBegin(this, GL_LINES);
                     for(int i=0;i+3<n;i+=4){
                         auto a=lv(i),b=lv(i+1),c=lv(i+2),d=lv(i+3);
-                        glVertex3f(a[0],a[1],a[2]);glVertex3f(b[0],b[1],b[2]);
-                        glVertex3f(b[0],b[1],b[2]);glVertex3f(c[0],c[1],c[2]);
-                        glVertex3f(c[0],c[1],c[2]);glVertex3f(d[0],d[1],d[2]);
-                        glVertex3f(d[0],d[1],d[2]);glVertex3f(a[0],a[1],a[2]);
+                        strokeVertex(a[0],a[1],a[2]);strokeVertex(b[0],b[1],b[2]);
+                        strokeVertex(b[0],b[1],b[2]);strokeVertex(c[0],c[1],c[2]);
+                        strokeVertex(c[0],c[1],c[2]);strokeVertex(d[0],d[1],d[2]);
+                        strokeVertex(d[0],d[1],d[2]);strokeVertex(a[0],a[1],a[2]);
                     }
-                    glEnd();
+                    strokeEnd();
                     break;
                 case QUAD_STRIP:
-                    glBegin(GL_LINES);
+                    strokeBegin(this, GL_LINES);
                     for(int i=0;i+3<n;i+=2){
                         auto a=lv(i),b=lv(i+1),c=lv(i+3),d=lv(i+2);
-                        glVertex3f(a[0],a[1],a[2]);glVertex3f(b[0],b[1],b[2]);
-                        glVertex3f(b[0],b[1],b[2]);glVertex3f(c[0],c[1],c[2]);
-                        glVertex3f(c[0],c[1],c[2]);glVertex3f(d[0],d[1],d[2]);
-                        glVertex3f(d[0],d[1],d[2]);glVertex3f(a[0],a[1],a[2]);
+                        strokeVertex(a[0],a[1],a[2]);strokeVertex(b[0],b[1],b[2]);
+                        strokeVertex(b[0],b[1],b[2]);strokeVertex(c[0],c[1],c[2]);
+                        strokeVertex(c[0],c[1],c[2]);strokeVertex(d[0],d[1],d[2]);
+                        strokeVertex(d[0],d[1],d[2]);strokeVertex(a[0],a[1],a[2]);
                     }
-                    glEnd();
+                    strokeEnd();
                     break;
                 default:
-                    glBegin(cl?GL_LINE_LOOP:GL_LINE_STRIP);
-                    for(auto& v:shapeVerts3D)glVertex3f(v[0],v[1],v[2]);
-                    glEnd();
+                    strokeBegin(this, cl?GL_LINE_LOOP:GL_LINE_STRIP);
+                    for(auto& v:shapeVerts3D)strokeVertex(v[0],v[1],v[2]);
+                    strokeEnd();
                     break;
             }
         }
@@ -3198,15 +3299,14 @@ void PApplet::endShape(int mode){
             glDisable(GL_STENCIL_TEST);
         }
         if(doStroke){
-            applyStroke(); glLineWidth(strokeW);
-            glBegin(cl ? GL_LINE_LOOP : GL_LINE_STRIP);
+            applyStroke(); strokeBegin(this, cl ? GL_LINE_LOOP : GL_LINE_STRIP);
             // Use 3D coords so transforms (rotateX/Y) are respected
-            for(auto& v : shapeVerts3D) glVertex3f(v[0], v[1], v[2]);
-            glEnd();
+            for(auto& v : shapeVerts3D) strokeVertex(v[0], v[1], v[2]);
+            strokeEnd();
             for (auto& ring : g_glContours) {  // cppmode-glshapefill
-                glBegin(GL_LINE_LOOP);
-                for (auto& v : ring) glVertex3f(v[0], v[1], v[2]);
-                glEnd();
+                strokeBegin(this, GL_LINE_LOOP);
+                for (auto& v : ring) strokeVertex(v[0], v[1], v[2]);
+                strokeEnd();
             }
             restoreLighting();
         }
@@ -3319,8 +3419,7 @@ void PApplet::bezierDetail(int d)    {bezierDetailVal=d;}
 // =============================================================================
 
 void PApplet::resetMatrix(){ if (_backend) { _backend->reset_matrix(); return; }
-    if (defaultP3D) { applyStandardModelview(); return; }  // P3D: back to the camera view like Java, not raw identity
-    glLoadIdentity();}
+    glResetMatrix();}
 void PApplet::applyMatrix(float n00,float n01,float n02,float n03,float n10,float n11,float n12,float n13,float n20,float n21,float n22,float n23,float n30,float n31,float n32,float n33){
     if(_backend){
         float m[16]={n00,n01,n02,n03,n10,n11,n12,n13,n20,n21,n22,n23,n30,n31,n32,n33};
@@ -3353,12 +3452,38 @@ void PApplet::shearY(float a)                   {if(_backend){_backend->shear_y(
 
 // cppmode-camextras: remember the camera and projection given to libprocessing so printCamera()
 // and printProjection() can show them (the fork has no getter for those)
+static float viewW(PApplet* a) { return g_glPg ? g_glPg->width : a->width; }
+static float viewH(PApplet* a) { return g_glPg ? g_glPg->height : a->height; }
 static float g_lpCam[9];  static bool g_lpCamSet = false;
 static int   g_lpProjKind = 0;  // 0 = Java default, 1 = perspective, 2 = ortho
 static float g_lpProj[6];
 static void cppmodeCamBasis(PApplet* a, float e[3], float x[3], float y[3], float z[3]);
 // libprocessing's ortho() puts what the camera looks at in the top left corner, one unit a pixel
 // whatever its bounds are (releases after v0.0.8-fork.2 follow their size). Moving the camera to the left and top bounds puts it where Java does.
+static void lpViewDefaults(float cam[9], int& kind, float proj[6]) {  // what is in effect, spelled out
+    PApplet* a = PApplet::g_papplet; if (!a) return;
+    const float w = viewW(a), h = viewH(a), cz = (h * 0.5f) / ::std::tan(PI / 6.0f);
+    const float d[9] = {w * 0.5f, h * 0.5f, cz, w * 0.5f, h * 0.5f, 0, 0, 1, 0}, p[6] = {PI / 3.0f, w / h, cz / 10.0f, cz * 10.0f, 0, 0};
+    for (int i = 0; i < 9; i++) cam[i] = g_lpCamSet ? g_lpCam[i] : d[i];
+    kind = g_lpProjKind ? g_lpProjKind : 1;
+    for (int i = 0; i < 6; i++) proj[i] = i >= 4 && kind == 1 ? 0 : g_lpProjKind ? g_lpProj[i] : p[i];
+}
+static void lpNewCamera(const float v[9]) {
+#ifdef CPPMODE_BACKEND_LIBPROCESSING
+    float c[9] = {}, p[6]; int k; lpViewDefaults(c, k, p);
+    if (::std::memcmp(c, v, sizeof c) != 0) static_cast<LibProcessingBackend*>(PApplet::g_papplet->_backend)->new_view();
+#else
+    (void)v;
+#endif
+}
+static void lpNewProjection(int kind, const float v[6]) {
+#ifdef CPPMODE_BACKEND_LIBPROCESSING
+    float c[9], p[6] = {}; int k = 0; lpViewDefaults(c, k, p);
+    if (k != kind || ::std::memcmp(p, v, sizeof p) != 0) static_cast<LibProcessingBackend*>(PApplet::g_papplet->_backend)->new_view();
+#else
+    (void)kind; (void)v;
+#endif
+}
 static void lpSendCamera(uint64_t g) {
     const float* v = g_lpCam;
     float s[3] = {0, 0, 0};
@@ -3369,16 +3494,18 @@ static void lpSendCamera(uint64_t g) {
     processing_camera(g, v[0] + s[0], v[1] + s[1], v[2] + s[2], v[3] + s[0], v[4] + s[1], v[5] + s[2], v[6], v[7], v[8]);
 }
 static void cppmodeLpCamera(uint64_t g, float ex, float ey, float ez, float cx, float cy, float cz, float ux, float uy, float uz) {
-    float v[9] = {ex, ey, ez, cx, cy, cz, ux, uy, uz}; for (int i = 0; i < 9; i++) g_lpCam[i] = v[i]; g_lpCamSet = true;
+    float v[9] = {ex, ey, ez, cx, cy, cz, ux, uy, uz}; lpNewCamera(v); for (int i = 0; i < 9; i++) g_lpCam[i] = v[i]; g_lpCamSet = true;
     lpSendCamera(g);
 }
 static void cppmodeLpPerspective(uint64_t g, float fov, float aspect, float n, float f) {
+    { const float v[6] = {fov, aspect, n, f, 0, 0}; lpNewProjection(1, v); }
     g_lpProjKind = 1; g_lpProj[0] = fov; g_lpProj[1] = aspect; g_lpProj[2] = n; g_lpProj[3] = f;
     if (g_lpCamSet) lpSendCamera(g);
     processing_perspective(g, fov, aspect, n, f);
 }
 static void cppmodeLpOrtho(uint64_t g, float l, float r, float b, float t, float n, float f) {
-    g_lpProjKind = 2; float v[6] = {l, r, b, t, n, f}; for (int i = 0; i < 6; i++) g_lpProj[i] = v[i];
+    float v[6] = {l, r, b, t, n, f}; lpNewProjection(2, v);
+    g_lpProjKind = 2; for (int i = 0; i < 6; i++) g_lpProj[i] = v[i];
     if (g_lpCamSet) lpSendCamera(g);
     processing_ortho(g, l, r, b, t, n, f);
 }
@@ -3388,9 +3515,9 @@ static void cppmodePrint4x4(const char* title, const float m[16]) {  // m is col
 }
 // cppmode-camfix2: the camera as Processing sees it: camera() values, or Java's default one
 static void cppmodeCamBasis(PApplet* a, float e[3], float x[3], float y[3], float z[3]) {
-    float cz = (a->height * 0.5f) / ::std::tan(PI / 6.0f);
-    float c[3] = {a->width * 0.5f, a->height * 0.5f, 0}, u[3] = {0, 1, 0};
-    e[0] = a->width * 0.5f; e[1] = a->height * 0.5f; e[2] = cz;
+    float cz = (viewH(a) * 0.5f) / ::std::tan(PI / 6.0f);
+    float c[3] = {viewW(a) * 0.5f, viewH(a) * 0.5f, 0}, u[3] = {0, 1, 0};
+    e[0] = viewW(a) * 0.5f; e[1] = viewH(a) * 0.5f; e[2] = cz;
     if (g_lpCamSet) for (int i = 0; i < 3; i++) { e[i] = g_lpCam[i]; c[i] = g_lpCam[3 + i]; u[i] = g_lpCam[6 + i]; }
     for (int i = 0; i < 3; i++) z[i] = e[i] - c[i];
     float zl = ::std::sqrt(z[0]*z[0] + z[1]*z[1] + z[2]*z[2]); if (zl > 0) for (int i = 0; i < 3; i++) z[i] /= zl;
@@ -3405,12 +3532,12 @@ static void lpScreenPoint(PApplet* a, float px, float py, float pz, double o[3])
     float P[3];
     auto* be = static_cast<LibProcessingBackend*>(a->_backend);
     be->model_point(px, py, pz, 1, P);
-    if (!a->defaultP3D || be->_cpp_saved_gid) { o[0] = P[0]; o[1] = P[1]; o[2] = 1; return; }  // 2D, and createGraphics() canvases
+    if (!glIs3D(a)) { o[0] = P[0]; o[1] = P[1]; o[2] = 1; return; }  // 2D
     float e[3], x[3], y[3], z[3]; cppmodeCamBasis(a, e, x, y, z);
     double c[3] = {0, 0, 0};
     for (int i = 0; i < 3; i++) { const double d = (double)P[i] - e[i]; c[0] += x[i] * d; c[1] += y[i] * d; c[2] -= z[i] * d; }
-    if (g_lpProjKind == 2) { o[0] = (c[0] - g_lpProj[0]) * a->width / (g_lpProj[1] - g_lpProj[0]); o[1] = (c[1] + g_lpProj[3]) * a->height / (g_lpProj[3] - g_lpProj[2]); o[2] = 1; return; }  // see lpSendCamera
-    const double W = a->width, H = a->height;
+    if (g_lpProjKind == 2) { o[0] = (c[0] - g_lpProj[0]) * viewW(a) / (g_lpProj[1] - g_lpProj[0]); o[1] = (c[1] + g_lpProj[3]) * viewH(a) / (g_lpProj[3] - g_lpProj[2]); o[2] = 1; return; }  // see lpSendCamera
+    const double W = viewW(a), H = viewH(a);
     const double fov = g_lpProjKind == 1 ? g_lpProj[0] : PI / 3.0, asp = g_lpProjKind == 1 ? g_lpProj[1] : W / H, f = 1 / ::std::tan(fov / 2);
     o[0] = (c[0] * f / asp + c[2]) * W / 2; o[1] = (c[1] * f + c[2]) * H / 2; o[2] = c[2];
 }
@@ -3420,9 +3547,9 @@ static void lpStrokeLines(const ::std::vector<::std::array<float, 3>>& pts) {
     PApplet* a = PApplet::g_papplet;
     if (!a || !a->_backend || !a->doStroke || a->strokeW <= 0 || a->strokeA <= 0 || pts.size() < 2) return;
     auto* be = static_cast<LibProcessingBackend*>(a->_backend);
-    const bool flat = !a->defaultP3D || be->_cpp_saved_gid, ortho = !flat && g_lpProjKind == 2;
+    const bool flat = !glIs3D(a), ortho = !flat && g_lpProjKind == 2;
     float e[3], x[3], y[3], z[3]; cppmodeCamBasis(a, e, x, y, z);
-    const double W = a->width, H = a->height, half = a->strokeW / 2;
+    const double W = viewW(a), H = viewH(a), half = a->strokeW / 2;
     double kx = 1, ky = 1;  // units on a pixel, one unit away from the camera (anywhere for ortho() and in 2D)
     if (ortho) { kx = (g_lpProj[1] - g_lpProj[0]) / W; ky = (g_lpProj[3] - g_lpProj[2]) / H; }
     else if (!flat) {
@@ -3494,7 +3621,7 @@ static void lpStrokeSphere(float r, int u, int v) {
     // lines on the far side of a filled sphere can't be seen: leave them out
     double eye[3] = {0, 0, 0}, horizon = 0;  // not "far": windows.h defines that away
     auto* be = static_cast<LibProcessingBackend*>(a->_backend);
-    bool cull = a->doFill && a->fillA >= 1.0f && a->defaultP3D && !be->_cpp_saved_gid && g_lpProjKind != 2 && !g_lpDepthOff;
+    bool cull = a->doFill && a->fillA >= 1.0f && glIs3D(a) && g_lpProjKind != 2 && !g_lpDepthOff;
     if (cull) {  // the camera, in the sphere's own coordinates
         float m[3][3], o[3], e[3], x[3], y[3], z[3];
         be->model_point(1, 0, 0, 0, m[0]); be->model_point(0, 1, 0, 0, m[1]); be->model_point(0, 0, 1, 0, m[2]); be->model_point(0, 0, 0, 1, o);
@@ -3636,88 +3763,112 @@ float PApplet::modelZ(float x,float y,float z) {
 // CAMERA
 // =============================================================================
 
-// Internal helper -- sets up the standard Processing Y-flipped perspective
-// camera. Called by camera() and perspective() so they stay in sync.
+// The camera and the projection are two separate things that stay until they are changed, also
+// from one frame to the next, as in Java. A createGraphics() buffer has its own pair.
+struct GlCam { bool camSet = false, projSet = false; float cam[16], proj[16]; };
+static GlCam g_glMain, g_glBuf;
+static GlCam& glView() { return g_glPg ? g_glBuf : g_glMain; }
+void cppmodeGlTarget(PGraphics* pg) {
+    g_glPg = pg; g_glBuf.camSet = g_glBuf.projSet = false;
+    if (!pg && PApplet::g_papplet) glViewport(0, 0, fbW, fbH);  // in real pixels: twice the size on a Retina screen
+}
+static void glProjection() {  // start a new projection; y points down, a buffer is turned around when it is shown
+    glMatrixMode(GL_PROJECTION); glLoadIdentity();
+    if (!g_glPg) glScalef(1, -1, 1);
+}
+static void glProjectionDone() {
+    GlCam& v = glView();
+    glGetFloatv(GL_PROJECTION_MATRIX, v.proj); v.projSet = true;
+    glMatrixMode(GL_MODELVIEW);
+}
+void PApplet::applyStandardProjection() {
+    const float w = g_glPg ? g_glPg->width : logicalW, h = g_glPg ? g_glPg->height : logicalH;
+    const float eyeZ = (h / 2.0f) / ::std::tan(PI * 60.0f / 360.0f);
+    glProjection();
+    _gluPerspective(60.0, (double)w / h, eyeZ / 10.0f, eyeZ * 10.0f);
+    glMatrixMode(GL_MODELVIEW);
+}
+// The start of a frame: the sketch's camera and projection, or the default ones
 void PApplet::applyDefaultCamera() {
-    float eyeZ  = ((float)logicalH / 2.0f) / ::std::tan(PI * 60.0f / 360.0f);
-    float near_ = eyeZ / 10.0f;
-    float far_  = eyeZ * 10.0f;
+    g_glPg = nullptr;
     if(gWindow){int fw=logicalW,fh=logicalH;glfwGetFramebufferSize(gWindow,&fw,&fh);if(fw>0)fbW=fw;if(fh>0)fbH=fh;}
     glViewport(0, 0, fbW, fbH);
-    glMatrixMode(GL_PROJECTION); glLoadIdentity();
-    glScalef(1,-1,1);
-    _gluPerspective(60.0, (double)logicalW / logicalH, near_, far_);
+    if (g_glMain.projSet) { glMatrixMode(GL_PROJECTION); glLoadMatrixf(g_glMain.proj); }
+    else applyStandardProjection();
     applyStandardModelview();
+    glEnable(GL_DEPTH_TEST);
 }
 
 void PApplet::camera(){
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
     if (_backend) {
         // Java's defaults, through the routed full-argument version
-        float cz = (height * 0.5f) / ::std::tan(PI / 6.0f);
-        camera(width * 0.5f, height * 0.5f, cz, width * 0.5f, height * 0.5f, 0, 0, 1, 0); return;
+        float cz = (viewH(this) * 0.5f) / ::std::tan(PI / 6.0f);
+        camera(viewW(this) * 0.5f, viewH(this) * 0.5f, cz, viewW(this) * 0.5f, viewH(this) * 0.5f, 0, 0, 1, 0); return;
     }
 #endif
-    applyDefaultCamera();
+    g_lpCamSet = false; glView().camSet = false;
+    if (!glIs3D(this)) applyStandardProjection();
+    applyStandardModelview();
 }
 void PApplet::camera(float ex,float ey,float ez,float cx,float cy,float cz,float ux,float uy,float uz){
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
     if (_backend) lpSetEye(ex, ey, ez);
 #endif
-    { float v[9] = {ex, ey, ez, cx, cy, cz, ux, uy, uz}; for (int i = 0; i < 9; i++) g_lpCam[i] = v[i]; g_lpCamSet = true; }  // cppmode-camfix2
     if(_backend){cppmodeLpCamera(_backend->graphics_id(),ex,ey,ez,cx,cy,cz,ux,uy,uz);return;}
-    float eyeZ = ((float)logicalH/2.0f) / ::std::tan(PI*60.0f/360.0f);
-    float near_ = eyeZ/10.0f, far_ = eyeZ*10.0f;
-    glMatrixMode(GL_PROJECTION); glLoadIdentity();
-    glScalef(1,-1,1);
-    _gluPerspective(60.0,(double)logicalW/logicalH,near_,far_);
+    { float v[9] = {ex, ey, ez, cx, cy, cz, ux, uy, uz}; for (int i = 0; i < 9; i++) g_lpCam[i] = v[i]; g_lpCamSet = true; }  // cppmode-camfix2
+    if (!glIs3D(this)) { applyStandardProjection(); glEnable(GL_DEPTH_TEST); }
     glMatrixMode(GL_MODELVIEW); glLoadIdentity();
     _gluLookAt(ex,ey,ez,cx,cy,cz,ux,uy,uz);
+    glGetFloatv(GL_MODELVIEW_MATRIX, glView().cam); glView().camSet = true;
     glFrontFace(GL_CW);
     glDisable(GL_CULL_FACE);
-    glEnable(GL_DEPTH_TEST);
 }
+// Between these two, translate() and the rotations move the camera
 void PApplet::beginCamera(){
-#ifdef CPPMODE_BACKEND_LIBPROCESSING
-    if (_backend) { processing_push_matrix(_backend->graphics_id()); return; }  // cppmode-camextras
-#endif
-    glMatrixMode(GL_MODELVIEW);glPushMatrix();}
-void PApplet::endCamera()  {
-#ifdef CPPMODE_BACKEND_LIBPROCESSING
-    if (_backend) { processing_pop_matrix(_backend->graphics_id()); return; }  // cppmode-camextras
-#endif
-    glPopMatrix();}
+    if (_backend) { _backend->reset_matrix(); return; }  // what follows stays in the matrix, for the rest of the frame
+    applyStandardModelview();
+}
+void PApplet::endCamera(){
+    if (_backend) return;
+    glGetFloatv(GL_MODELVIEW_MATRIX, glView().cam); glView().camSet = true;
+}
 
 void PApplet::perspective(){
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
     if (_backend) {
         // Java's defaults, through the routed full-argument version
-        float cz = (height * 0.5f) / ::std::tan(PI / 6.0f);
-        perspective(PI / 3.0f, (float)width / (float)height, cz / 10.0f, cz * 10.0f); return;
+        float cz = (viewH(this) * 0.5f) / ::std::tan(PI / 6.0f);
+        perspective(PI / 3.0f, (float)viewW(this) / (float)viewH(this), cz / 10.0f, cz * 10.0f); return;
     }
 #endif
-    applyDefaultCamera();
+    g_lpProjKind = 0; glView().projSet = false;
+    applyStandardProjection();
 }
 void PApplet::perspective(float fov, float aspect, float zNear, float zFar) {
-    g_lpProjKind = 1; g_lpProj[0] = fov; g_lpProj[1] = aspect; g_lpProj[2] = zNear; g_lpProj[3] = zFar;  // cppmode-camfix2
     if(_backend){cppmodeLpPerspective(_backend->graphics_id(),fov,aspect,zNear,zFar);return;}
-    glMatrixMode(GL_PROJECTION); glLoadIdentity();
-    glScalef(1,-1,1);
+    g_lpProjKind = 1; g_lpProj[0] = fov; g_lpProj[1] = aspect; g_lpProj[2] = zNear; g_lpProj[3] = zFar;  // cppmode-camfix2
+    glProjection();
     _gluPerspective(degrees(fov), aspect, zNear, zFar);
-    applyStandardModelview();
+    glProjectionDone();
 }
-// Helper shared by ortho() and perspective() -- sets up the standard
-// Processing modelview camera (eye at eyeZ looking at canvas centre,
-// Y-down screen coordinates) and enables depth test.
+// The camera without any translate() or rotate(): the one from camera(), or the default one,
+// which looks at the center of the canvas from where one unit is one pixel.
+void PApplet::glResetMatrix() {
+    if (glIs3D(this)) { applyStandardModelview(); return; }  // P3D: back to the camera view like Java, not raw identity
+    glLoadIdentity();
+    if (g_glPg) { glScalef(1, -1, 1); glTranslatef(0, -(float)g_glPg->height, 0); }  // as in beginDraw()
+}
 void PApplet::applyStandardModelview() {
-    float eyeZ = ((float)logicalH / 2.0f) / ::std::tan(PI * 60.0f / 360.0f);
-    glMatrixMode(GL_MODELVIEW); glLoadIdentity();
-    _gluLookAt(logicalW/2.0, logicalH/2.0, eyeZ,
-              logicalW/2.0, logicalH/2.0, 0,
-              0, 1, 0);
+    const float w = g_glPg ? g_glPg->width : logicalW, h = g_glPg ? g_glPg->height : logicalH;
+    glMatrixMode(GL_MODELVIEW);
+    if (glView().camSet) glLoadMatrixf(glView().cam);
+    else {
+        glLoadIdentity();
+        _gluLookAt(w/2.0, h/2.0, (h / 2.0f) / ::std::tan(PI * 60.0f / 360.0f), w/2.0, h/2.0, 0, 0, 1, 0);
+    }
     glFrontFace(GL_CW);
     glDisable(GL_CULL_FACE);
-    glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
 }
 
@@ -3725,41 +3876,22 @@ void PApplet::ortho() {
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
     if (_backend) {
         // Java's defaults, through the routed full-argument version
-        float cz = (height * 0.5f) / ::std::tan(PI / 6.0f);
-        ortho(-width * 0.5f, width * 0.5f, -height * 0.5f, height * 0.5f, 0.0f, cz * 10.0f); return;
+        float cz = (viewH(this) * 0.5f) / ::std::tan(PI / 6.0f);
+        ortho(-viewW(this) * 0.5f, viewW(this) * 0.5f, -viewH(this) * 0.5f, viewH(this) * 0.5f, 0.0f, cz * 10.0f); return;
     }
 #endif
-    // Default ortho: 1:1 pixel mapping, origin at top-left, Y increases downward.
-    // glOrtho(l, r, bottom, top, near, far):
-    //   bottom = winHeight (screen bottom = large Y in Processing)
-    //   top    = 0         (screen top    = Y=0 in Processing)
-    // gluLookAt is NOT used here -- we want raw screen-space coordinates,
-    // so we use a simple identity modelview with Y-flipped glOrtho.
-    glMatrixMode(GL_PROJECTION); glLoadIdentity();
-    glOrtho(0, logicalW, logicalH, 0, -logicalH, logicalH);
-    glMatrixMode(GL_MODELVIEW); glLoadIdentity();
-    glFrontFace(GL_CW);
-    glDisable(GL_CULL_FACE);
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LEQUAL);
+    const float w = viewW(this), h = viewH(this);
+    ortho(-w * 0.5f, w * 0.5f, -h * 0.5f, h * 0.5f, 0.0f, h * 8.6602540f);
 }
 
 void PApplet::ortho(float l, float r, float b, float t, float n, float f) {
-    { g_lpProjKind = 2; float v[6] = {l, r, b, t, n, f}; for (int i = 0; i < 6; i++) g_lpProj[i] = v[i]; }  // cppmode-camfix2
     if(_backend){cppmodeLpOrtho(_backend->graphics_id(),l,r,b,t,n,f);return;}
-    // Processing Java ortho() uses the SAME standard modelview as perspective()
-    // (eye at eyeZ above canvas center, looking at canvas center).
-    // Only the projection changes: orthographic instead of frustum.
-    // The Y-flip (glScalef 1,-1,1) is applied in projection space so that
-    // Processing's Y-down screen coordinate convention is preserved.
-    //
-    // With the standard camera, world point (w/2, h/2, 0) is at screen center.
-    // ortho(-w/2, w/2, -h/2, h/2) covers that range around the camera target.
-    // So translate(w/2, h/2) correctly lands at the center of the screen.
-    glMatrixMode(GL_PROJECTION); glLoadIdentity();
-    glScalef(1,-1,1);  // Y-flip before ortho (Java order)
+    { g_lpProjKind = 2; float v[6] = {l, r, b, t, n, f}; for (int i = 0; i < 6; i++) g_lpProj[i] = v[i]; }  // cppmode-camfix2
+    // Only the projection: the camera stays where it is
+    glProjection();
     glOrtho(l, r, b, t, n, f);
-    applyStandardModelview();
+    glProjectionDone();
+    if (!glIs3D(this)) { applyStandardModelview(); glEnable(GL_DEPTH_TEST); }
 }
 
 void PApplet::frustum(float l, float r, float b, float t, float n, float f) {
@@ -3774,9 +3906,10 @@ void PApplet::frustum(float l, float r, float b, float t, float n, float f) {
             cppmodeLpPerspective(_backend->graphics_id(), 2.0f * ::std::atan(hh / n), hw / hh, n, f);
         return;
     }
-    glMatrixMode(GL_PROJECTION); glLoadIdentity();
+    glProjection();
     glFrustum(l, r, b, t, n, f);
-    applyStandardModelview();
+    glProjectionDone();
+    if (!glIs3D(this)) { applyStandardModelview(); glEnable(GL_DEPTH_TEST); }
 }
 void PApplet::printCamera(){
     {  // cppmode-camfix2: both renderers: camera() values, or Java's default camera
@@ -3823,9 +3956,8 @@ void PApplet::printProjection(){
 // Processing Java passes light colors in the range [0..255].
 // OpenGL fixed-function expects [0..1].  We normalise on entry.
 //
-// Light positions/directions must be submitted while the modelview matrix
-// is in EYE SPACE (camera transform only, no object transforms).
-// We use glPushMatrix/glLoadIdentity to achieve this for every light.
+// Light positions and directions go through the current modelview matrix,
+// as in Java, so lights() after camera() shines along the world's z axis.
 // ---------------------------------------------------------------------------
 
 // Convenience: normalise a 0-255 colour component to 0.0-1.0
@@ -3957,10 +4089,12 @@ fn fragment(mesh: VertexOutput) -> @location(0) vec4<f32> {
     let P = mesh.world_position.xyz;
     let V = normalize(plights.eye.xyz - P);
     // 2D shapes have no normals: face the camera, like P3D does for them
-    var N = V;
+    // with ortho() every point is seen from the same direction
+    let F = select(V, normalize(view.world_from_view[2].xyz), view.clip_from_view[3][3] > 0.5);
+    var N = F;
     if (length(mesh.world_normal) > 1e-4) { N = normalize(mesh.world_normal); }
     // P3D lights back faces with the flipped normal
-    if (dot(N, V) < 0.0) { N = -N; }
+    if (dot(N, F) < 0.0) { N = -N; }
     var base = vec4(to_srgb(mesh.color.rgb), mesh.color.a);  // cppmode-litshare: the shape's fill, from its vertices
     if (plights.mat_emissive.w > 1.5) { base = plights.fill; }                    // box(), sphere(): their mesh has no fill
     else if (plights.mat_emissive.w > 0.5) { base = vec4(mesh.color.rgb, mesh.color.a); }  // cppmode-blend: screen colors
@@ -3995,7 +4129,12 @@ static LpLightSlot g_lpSlots[LP_MAX_LIGHTS];
 static float g_lpMatSpec[3] = {0, 0, 0}, g_lpMatShin = 1, g_lpMatEmis[3] = {0, 0, 0}, g_lpMatAmb[3] = {0, 0, 0};
 static bool  g_lpMatAmbSet = false;
 static float g_lpEye[3] = {0, 0, 0};  // camera position, set by camera()  // until ambient() is called, ambient follows the fill
-static ::std::map<::std::array<float, 20>, uint64_t> g_lpLitMats;
+// A material shows every shape of the frame with its last values. So each set of lights that something
+// was drawn with has its own materials: set 0, 1, 2... of the frame, the same ones every frame.
+static int  g_lpLightSet = 0, g_lpLightSets = 0;
+static bool g_lpSetUsed = false;  // while the lights are off: something was drawn with this set
+static void lpNewLightSet() { g_lpLightSet = ++g_lpLightSets; lpLightsUsed = g_lpSetUsed = false; }
+static ::std::map<::std::array<float, 21>, uint64_t> g_lpLitMats;
 static ::std::map<uint64_t, uint64_t> g_lpClipMats;  // cppmode-litclip: those made for a clip() rectangle, and the frame they were last used in
 static uint64_t g_lpPbr = 0;  // the lit material currently selected
 static void lpUploadSlotRaw(uint64_t m, int i) {
@@ -4028,11 +4167,12 @@ enum { LP_FILL_VERTS = 0, LP_FILL_BLEND = 1, LP_FILL_MATERIAL = 2 };
 static uint64_t lpLitMatFor(float r, float g, float b, float a, int from = LP_FILL_VERTS) {
     if (g_lpLitFailed) return 0;
     const bool own = from == LP_FILL_MATERIAL;
-    ::std::array<float, 20> key{own ? 2 + r : (float)from, own ? g : 0, own ? b : 0, a,  // cppmode-litshare: fill comes from the vertices
+    ::std::array<float, 21> key{own ? 2 + r : (float)from, own ? g : 0, own ? b : 0, a,  // cppmode-litshare: fill comes from the vertices
         g_lpMatSpec[0], g_lpMatSpec[1], g_lpMatSpec[2], g_lpMatShin,
         g_lpMatEmis[0], g_lpMatEmis[1], g_lpMatEmis[2],
         g_lpMatAmb[0], g_lpMatAmb[1], g_lpMatAmb[2], g_lpMatAmbSet ? 1.0f : 0.0f};
     if (g_lpClipOn) { key[15] = 1; for (int i = 0; i < 4; i++) key[16 + i] = g_lpClipPx[i]; }
+    key[20] = (float)g_lpLightSet;
     auto it = g_lpLitMats.find(key);
     if (it != g_lpLitMats.end()) { if (g_lpClipOn) g_lpClipMats[it->second] = g_lpFrameNo; return it->second; }
     if (!g_lpLitShader) {
@@ -4080,7 +4220,9 @@ static void lpLitColor(LpShapeVert& q, const float* ambient) {
     const V3 yz = cross(Y, Z), zx = cross(Z, X), xy = cross(X, Y);  // normals keep square to the surface under scale()
     V3 N = unit({q.nx*yz[0] + q.ny*zx[0] + q.nz*xy[0], q.nx*yz[1] + q.ny*zx[1] + q.nz*xy[1], q.nx*yz[2] + q.ny*zx[2] + q.nz*xy[2]});
     const V3 V = unit({g_lpEye[0] - P[0], g_lpEye[1] - P[1], g_lpEye[2] - P[2]});
-    if (dot(N, V) < 0) for (float& x : N) x = -x;
+    V3 F = V;
+    if (g_lpProjKind == 2) { float c[9], pr[6]; int k; lpViewDefaults(c, k, pr); F = {c[0] - c[3], c[1] - c[4], c[2] - c[5]}; }
+    if (dot(N, F) < 0) for (float& x : N) x = -x;
     V3 amb{0, 0, 0}, dif{0, 0, 0}, spe{0, 0, 0};
     const float shin = ::std::max(g_lpMatShin, 1.0f);
     for (int i = 0; i < g_lpLightCount; i++) {
@@ -4160,10 +4302,20 @@ static void lpSeeThroughSphere(float r, int u, int v) {
 }
 // kind: 0 ambient, 1 directional, 2 point, 3 spot. Positions and directions are
 // in sketch coordinates; with P3D's camera, world and sketch axes agree.
+static void lpLitForgetSent();
+static void lpLitRefresh();
+static void lpUploadSet() {
+    for (auto& kv : g_lpLitMats) {
+        if (kv.first[20] != (float)g_lpLightSet) continue;
+        for (int i = 0; i < g_lpLightCount; i++) lpUploadSlot(kv.second, i);
+        lpUploadCount(kv.second);
+    }
+}
 static void lpAddLight(int kind, float r, float g, float b,
                        float x, float y, float z, float nx, float ny, float nz,
                        float spotCos, float conc) {
     if (!g_lpPbr || g_lpLightCount >= LP_MAX_LIGHTS) return;
+    if (lpLightsUsed) lpNewLightSet();
     int i = g_lpLightCount++;
     LpLightSlot& L = g_lpSlots[i];
     // cppmode-lightxform: Java runs light positions and directions through the model matrix
@@ -4177,10 +4329,8 @@ static void lpAddLight(int kind, float r, float g, float b,
     float spe[4] = {g_lpLightSpec[0], g_lpLightSpec[1], g_lpLightSpec[2], 0};
     float fal[4] = {g_lpFalloff[0], g_lpFalloff[1], g_lpFalloff[2], 0};
     for (int k = 0; k < 4; k++) { L.pos[k] = pos[k]; L.dir[k] = dir[k]; L.color[k] = col[k]; L.spec[k] = spe[k]; L.fall[k] = fal[k]; }
-    for (auto& kv : g_lpLitMats) {
-        lpUploadSlot(kv.second, i);
-        lpUploadCount(kv.second);
-    }
+    lpUploadSet();
+    lpLitForgetSent(); lpLitRefresh();
 }
 static bool g_lpLit = false;
 static bool lpLitOn() { return g_lpLit; }  // cppmode-littex
@@ -4194,6 +4344,7 @@ static void lpEnsureLit(uint64_t gid) {
     uint64_t m = pa ? lpLitMatFor(pa->fillR, pa->fillG, pa->fillB, pa->fillA) : 0;
     if (!m) return;
     g_lpPbr = m;
+    lpLightsUsed = g_lpSetUsed;  // what was drawn without lights doesn't count
     processing_push_style(gid);
     processing_material(gid, m);
     g_lpLit = true;
@@ -4230,10 +4381,12 @@ static void lpUnlit(uint64_t gid) {
     if (!g_lpLit) return;
     processing_pop_style(gid);
     g_lpLit = false;
+    g_lpSetUsed = lpLightsUsed;
 }
 static void lpLightsReset(uint64_t gid, bool midFrame = false) {
     // a frame that ended with lights on would leave their material on the next frame's first shapes
     if (g_lpLit) { lpUnlit(gid); if (!midFrame) { processing_reset_material(gid); lpLitForgetSent(); } }
+    if (!midFrame) { g_lpLightSet = g_lpLightSets = 0; lpLightsUsed = g_lpSetUsed = false; }
     g_lpLightCount = 0;
     g_lpFalloff[0] = 1; g_lpFalloff[1] = 0; g_lpFalloff[2] = 0;
     g_lpLightSpec[0] = g_lpLightSpec[1] = g_lpLightSpec[2] = 0;
@@ -4306,11 +4459,8 @@ void PApplet::lights() {
     glLightfv(GL_LIGHT0, GL_DIFFUSE,  dif);
     glLightfv(GL_LIGHT0, GL_SPECULAR, zero);
 
-    // Set in eye space so light direction is fixed relative to camera
-    glPushMatrix();
-    glLoadIdentity();
+    // Goes through the camera and rotations like the shapes, as in Java
     glLightfv(GL_LIGHT0, GL_POSITION, pos);
-    glPopMatrix();
 
     lightIndex = 1;
 }
@@ -4370,8 +4520,6 @@ void PApplet::directionalLight(float r, float g, float b, float nx, float ny, fl
     GLenum lt = GL_LIGHT0 + lightIndex++;
 
     GLfloat col[]  = { lc(r), lc(g), lc(b), 1.0f };
-    // Negate direction and flip Y to compensate for glScalef(1,-1,1) in modelview
-    GLfloat pos[]  = { -nx, ny, -nz, 0.0f };
     GLfloat zero[] = { 0.0f, 0.0f, 0.0f, 1.0f };
 
     glEnable(GL_LIGHTING);
@@ -4388,15 +4536,9 @@ void PApplet::directionalLight(float r, float g, float b, float nx, float ny, fl
     glLightfv(lt, GL_AMBIENT,  zero);
     glLightfv(lt, GL_DIFFUSE,  col);
     glLightfv(lt, GL_SPECULAR, spec);
-    // Set in pure eye space (no world transforms) like Java Processing.
-    // toward-light in eye space: negate direction, flip Y for our Y-down convention.
-    glPushMatrix();
-    glLoadIdentity();
-    // toward-light = negate direction. Y negated because Processing Y-down maps to eye Y-up
-    // (glScalef(1,-1,1) in projection flips screen Y, so world +Y = eye -Y)
+    // Towards the light. Goes through the camera and rotations like the shapes, as in Java
     GLfloat posE[] = { -nx, -ny, -nz, 0.0f };
     glLightfv(lt, GL_POSITION, posE);
-    glPopMatrix();
 }
 
 // Point light: emits in all directions from a world-space position.
@@ -5169,6 +5311,16 @@ PImage* PApplet::createImage(int w,int h,int mode){
     return img;
 }
 
+// Without this every updatePixels() left the image before it in memory. Older engines can't free one.
+void PImage::freeLpImage() {
+#ifdef CPPMODE_BACKEND_LIBPROCESSING
+    static const auto destroy = (void (*)(uint64_t))cppmode_lp_find("processing_image_destroy");
+    PApplet* a = PApplet::g_papplet;
+    if (lp_image_id && destroy && a && a->_backend && !dynamic_cast<PGraphics*>(this)) destroy(lp_image_id);
+#endif
+    lp_image_id = 0;
+}
+
 // Upload a PImage's CPU pixels to libprocessing the first time it is drawn,
 // and again after updatePixels(). Works for loadImage, createImage and URLs.
 #ifdef CPPMODE_BACKEND_LIBPROCESSING
@@ -5184,7 +5336,10 @@ static bool lpEnsureImage(ProcessingBackend* be, PImage* img) {
         rgba[i*4+2] =  c        & 0xff;
         rgba[i*4+3] = (c >> 24) & 0xff;
     }
-    img->lp_image_id = be->image_create_rgba((uint32_t)img->width, (uint32_t)img->height, rgba.data());
+    const uint64_t id = be->image_create_rgba((uint32_t)img->width, (uint32_t)img->height, rgba.data());
+    if (g_lpTexImg && g_lpTexImg == img->lp_image_id) g_lpTexImg = id;
+    img->freeLpImage();
+    img->lp_image_id = id;
     img->dirty = false;
     return img->lp_image_id != 0;
 }
@@ -5310,10 +5465,36 @@ template <class S> static void cppmodeLpStyleLoad(const S& s, PApplet* p) {
     CPPMODE_LP_STYLE_FIELDS(X)
 #undef X
 }
+// A createGraphics() buffer starts without the canvas's camera and lights, and leaves them as they were
+struct LpView { float cam[9], proj[6], eye[3], fall[3], spec[3]; bool camSet, lit, used, setUsed; int kind, count, set; LpLightSlot slots[LP_MAX_LIGHTS]; };
+static LpView g_lpMainView;
+static void lpViewPush() {
+    LpView& v = g_lpMainView;
+    ::std::memcpy(v.cam, g_lpCam, sizeof v.cam); ::std::memcpy(v.proj, g_lpProj, sizeof v.proj); ::std::memcpy(v.eye, g_lpEye, sizeof v.eye);
+    ::std::memcpy(v.fall, g_lpFalloff, sizeof v.fall); ::std::memcpy(v.spec, g_lpLightSpec, sizeof v.spec); ::std::memcpy(v.slots, g_lpSlots, sizeof v.slots);
+    v.camSet = g_lpCamSet; v.lit = g_lpLit; v.kind = g_lpProjKind; v.count = g_lpLightCount;
+    v.used = lpLightsUsed; v.setUsed = g_lpSetUsed; v.set = g_lpLightSet; lpNewLightSet();
+    g_lpCamSet = g_lpLit = false; g_lpProjKind = 0; g_lpLightCount = 0;
+    g_lpFalloff[0] = 1; g_lpFalloff[1] = g_lpFalloff[2] = 0; g_lpLightSpec[0] = g_lpLightSpec[1] = g_lpLightSpec[2] = 0;
+    lpLitForgetSent();
+}
+static void lpViewPop() {
+    const LpView& v = g_lpMainView;
+    ::std::memcpy(g_lpCam, v.cam, sizeof v.cam); ::std::memcpy(g_lpProj, v.proj, sizeof v.proj);
+    ::std::memcpy(g_lpFalloff, v.fall, sizeof v.fall); ::std::memcpy(g_lpLightSpec, v.spec, sizeof v.spec); ::std::memcpy(g_lpSlots, v.slots, sizeof v.slots);
+    g_lpCamSet = v.camSet; g_lpLit = v.lit; g_lpProjKind = v.kind; g_lpLightCount = v.count;
+    if (::std::memcmp(g_lpEye, v.eye, sizeof v.eye) != 0) lpSetEye(v.eye[0], v.eye[1], v.eye[2]);
+    lpLightsUsed = v.used; g_lpSetUsed = v.setUsed; g_lpLightSet = v.set;
+    lpUploadSet();
+    lpLitForgetSent();
+}
 bool cppmodeLpBeginDraw(PGraphics* pg) {
     PApplet* app = PApplet::g_papplet;
     if (!pg || !app || !app->_backend) return false;
-    if (!static_cast<LibProcessingBackend*>(app->_backend)->cpp_pg_begin(pg->width, pg->height, pg->lp_surface, pg->lp_graphics)) return true;
+    const bool fresh = !pg->lp_graphics;
+    if (!static_cast<LibProcessingBackend*>(app->_backend)->cpp_pg_begin(pg->width, pg->height, pg->is3D, pg->lp_surface, pg->lp_graphics)) return true;
+    lpViewPush(); g_glPg = pg;
+    if (fresh && pg->is3D) { app->camera(); app->perspective(); }
     cppmodeLpStyleSave(pg->_savedMainStyle, app);
     cppmodeLpStyleLoad(pg->myStyle, app);
     return true;
@@ -5324,6 +5505,7 @@ bool cppmodeLpEndDraw(PGraphics* pg) {
     if (!pg->lp_graphics) return true;  // endDraw() without beginDraw()
     static_cast<LibProcessingBackend*>(app->_backend)->cpp_pg_end(pg->lp_graphics);
     cppmodeLpStyleSave(pg->myStyle, app);          // remember pg's style for next time
+    g_glPg = nullptr; lpViewPop();
     cppmodeLpStyleLoad(pg->_savedMainStyle, app);  // and give the main canvas its own back
     pg->lp_image_id = pg->lp_surface;   // the offscreen surface is an image, image(pg) draws it
     pg->dirty = false;
@@ -5337,7 +5519,7 @@ static void cppmodeLpSaveFrame(PApplet* app, const ::std::string& filename) {
         char num[32]; snprintf(num, sizeof num, "%0*d", (int)(q - p), app->frameCount);
         fn.replace(p, q - p, num);
     }
-    if (!fn.empty() && fn[0] != '/') {
+    if (!fn.empty() && !::std::filesystem::path(fn).is_absolute()) {
         const char* sp = getenv("PROCESSING_SKETCH_PATH");
         if (sp && sp[0]) fn = ::std::string(sp) + "/" + fn;
     }
@@ -5370,7 +5552,7 @@ static void cppmodeLpFilter(PApplet* app, int mode, float param) {
 }
 static bool cppmodeLpWriteArgb(const ::std::string& fn0, const ::std::vector<unsigned int>& px, int w, int h) {
     ::std::string fn = fn0;
-    if (!fn.empty() && fn[0] != '/') {
+    if (!fn.empty() && !::std::filesystem::path(fn).is_absolute()) {
         const char* sp = getenv("PROCESSING_SKETCH_PATH");
         if (sp && sp[0]) fn = ::std::string(sp) + "/" + fn;
     }
@@ -5601,7 +5783,7 @@ void PApplet::image(PImage* img, float dx1,float dy1,float dx2,float dy2,
     glEnable(GL_BLEND); glApplyBlend(g_glBlendMode);
     glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D,img->texID);
     glColor4f(doTint?tintR:1.f,doTint?tintG:1.f,doTint?tintB:1.f,doTint?tintA:1.f);
-    glBegin(GL_QUADS);
+    glBegin(GL_TRIANGLE_FAN);
     glTexCoord2f(u1,v1); glVertex2f(dx1,dy1);
     glTexCoord2f(u2,v1); glVertex2f(dx2,dy1);
     glTexCoord2f(u2,v2); glVertex2f(dx2,dy2);
@@ -5778,15 +5960,25 @@ void PApplet::updatePixels() {
     glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,winWidth,winHeight,0,GL_RGBA,GL_UNSIGNED_BYTE,rgba.data());
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    // the whole canvas, whatever the sketch's matrix, camera, depth and blending
+    const bool depth = glIsEnabled(GL_DEPTH_TEST), blend = glIsEnabled(GL_BLEND), light = glIsEnabled(GL_LIGHTING);
+    glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_LIGHTING);
+    glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity(); glOrtho(0,winWidth,winHeight,0,-1,1);
+    glMatrixMode(GL_MODELVIEW);  glPushMatrix(); glLoadIdentity();
     glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D,tex);
     glColor4f(1,1,1,1);
-    glBegin(GL_QUADS);
+    glBegin(GL_TRIANGLE_FAN);
     glTexCoord2f(0,1);glVertex2f(0,0);
     glTexCoord2f(1,1);glVertex2f(winWidth,0);
     glTexCoord2f(1,0);glVertex2f(winWidth,winHeight);
     glTexCoord2f(0,0);glVertex2f(0,winHeight);
     glEnd();
     glDisable(GL_TEXTURE_2D); glDeleteTextures(1,&tex);
+    glMatrixMode(GL_PROJECTION); glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);  glPopMatrix();
+    if (depth) glEnable(GL_DEPTH_TEST);
+    if (blend) glEnable(GL_BLEND);
+    if (light) glEnable(GL_LIGHTING);
 #endif
 }
 // cppmode-lpcopy: canvas pixels for get()/copy()/blend() in the libprocessing renderer
@@ -5921,18 +6113,10 @@ void PApplet::clip(float x, float y, float w, float h) {
         else if (currentImageMode == RADIUS) { x1 = x - w; y1 = y - h; x2 = x + w; y2 = y + h; }
         if (x2 < x1) ::std::swap(x1, x2);
         if (y2 < y1) ::std::swap(y1, y2);
-        // the window canvas is in framebuffer pixels (HiDPI), a createGraphics buffer is 1:1
-        float s = 1.0f;
-        auto* lb = static_cast<LibProcessingBackend*>(_backend);
-        if (!lb->_cpp_saved_gid && gWindow) {
-            int fw = 0, fh = 0, ww = 0, wh = 0;
-            glfwGetFramebufferSize(gWindow, &fw, &fh); glfwGetWindowSize(gWindow, &ww, &wh);
-            if (ww > 0) s = (float)fw / (float)ww;
-        }
-        processing_clip(_backend->graphics_id(), x1 * s, y1 * s, (x2 - x1) * s, (y2 - y1) * s);
+        processing_clip(_backend->graphics_id(), x1, y1, x2 - x1, y2 - y1);
         g_lpClipOn = true;
         const float r[4] = {x1, y1, x2, y2};
-        for (int i = 0; i < 4; i++) { g_lpClip[i] = r[i]; g_lpClipPx[i] = r[i] * s; }
+        for (int i = 0; i < 4; i++) { g_lpClip[i] = g_lpClipPx[i] = r[i]; }
         lpClipChanged();
         return;
     }
@@ -6528,6 +6712,14 @@ void PApplet::run(){
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
 #else
     glfwWindowHint(GLFW_SAMPLES,4);
+    // One canvas pixel for each unit, as with Java's default pixelDensity(1), on Retina and scaled
+    // screens too: pixels[], get(), clip() and filter() count on it
+#if defined(__APPLE__)
+    glfwWindowHint(GLFW_COCOA_RETINA_FRAMEBUFFER, GLFW_FALSE);
+#elif defined(GLFW_SCALE_FRAMEBUFFER) && !defined(__EMSCRIPTEN__)
+    { int major = 0, minor = 0; glfwGetVersion(&major, &minor, nullptr);
+      if (major > 3 || (major == 3 && minor >= 4)) glfwWindowHint(GLFW_SCALE_FRAMEBUFFER, GLFW_FALSE); }
+#endif
 #ifdef __EMSCRIPTEN__
     // Browsers empty the canvas after every frame unless told not to. In Processing, what
     // is drawn stays until something covers it.
@@ -7483,17 +7675,24 @@ bool PApplet::saveTable(const ::std::string& path,const Table& t,const ::std::st
 // PSHAPE IMPLEMENTATION
 // =============================================================================
 void PApplet::shapeMode(int mode){ shapeDrawMode=mode; }
-PShape PApplet::createShape(int kind){ return PShape(kind); }
+PShape PApplet::createShape(int kind){
+    PShape s(kind);
+    if (kind != GROUP) takeStyle(s);
+    return s;
+}
+// like Java, a shape takes the sketch's fill and stroke when it is created
+void PApplet::takeStyle(PShape& s) {
+    s.hasFill = doFill;   s.fillR = fillR; s.fillG = fillG; s.fillB = fillB; s.fillA = fillA;
+    s.hasStroke = doStroke; s.strokeR = strokeR; s.strokeG = strokeG; s.strokeB = strokeB; s.strokeA = strokeA;
+    s.strokeW = strokeW;
+}
 // cppmode-pshapeprim: primitives keep kind + numbers, drawn by drawPShape through
 // rect(), ellipse(), arc() and friends, so both renderers draw them
 PShape PApplet::makePrimShape(int kind, ::std::vector<float> p) {
     PShape s(kind);
     s.prim = kind;
     s.params = ::std::move(p);
-    // like Java, a primitive takes the sketch's fill and stroke when it is created
-    s.hasFill = doFill;   s.fillR = fillR; s.fillG = fillG; s.fillB = fillB; s.fillA = fillA;
-    s.hasStroke = doStroke; s.strokeR = strokeR; s.strokeG = strokeG; s.strokeB = strokeB; s.strokeA = strokeA;
-    s.strokeW = strokeW;
+    takeStyle(s);
     s.styleEnabled = true;
     return s;
 }
@@ -8100,7 +8299,10 @@ struct CppPShapeMat {
 void PApplet::drawPShape(const PShape& s,float x,float y,float w,float h,bool parentStyleEnabled){
     if(!s.visible)return;
     CppPShapeMat pshapeMaterial;  // PShapes use their own material
-    if (s.prim) {  // cppmode-pshapeprim
+    // beginShape(QUADS) and the like, but not the meshes of loadShape(), which have normals and textures of their own
+    const bool pieces = !s.prim && s.children.empty() && !s.texId && (s.kind == POINTS || s.kind == LINES || (s.kind == TRIANGLES && s.hasStroke)
+                     || s.kind == TRIANGLE_FAN || s.kind == TRIANGLE_STRIP || s.kind == QUADS || s.kind == QUAD_STRIP);
+    if (s.prim || pieces) {  // cppmode-pshapeprim
         bool se = s.styleEnabled && parentStyleEnabled;
         pushMatrix();
         translate(x, y);
@@ -8111,6 +8313,12 @@ void PApplet::drawPShape(const PShape& s,float x,float y,float w,float h,bool pa
             colorMode(RGB, 1, 1, 1, 1);
             if (s.hasFill) fill(s.fillR, s.fillG, s.fillB, s.fillA); else noFill();
             if (s.hasStroke) { stroke(s.strokeR, s.strokeG, s.strokeB, s.strokeA); strokeWeight(s.strokeW); } else noStroke();
+        }
+        if (pieces) {
+            if (w > 0 && h > 0 && s.width > 0 && s.height > 0) { float gx, gy; cppGeoScale(s, gx, gy); scale(w / (s.width * gx), h / (s.height * gy)); }
+            beginShape(s.kind);
+            for (const auto& v : s.verts) if (v.z != 0) vertex(v.x, v.y, v.z); else vertex(v.x, v.y);
+            endShape();
         }
         rectMode(CORNER); ellipseMode(CENTER);
         const auto& p = s.params;
@@ -8323,10 +8531,14 @@ void PApplet::drawPShape(const PShape& s,float x,float y,float w,float h,bool pa
         if(useStroke && s.kind!=TRIANGLES){
             if(se) glColor4f(s.strokeR,s.strokeG,s.strokeB,s.strokeA);
             else   applyStroke();
-            glLineWidth(se?s.strokeW:strokeW);
-            glBegin(s.closed?GL_LINE_LOOP:GL_LINE_STRIP);
-            for(auto& v:s.verts) glVertex3f(v.x,v.y,v.z);
-            glEnd();
+            // each subpath (an island or a hole) has its own outline
+            const size_t subs=::std::max<size_t>(1,s.subpathStarts.size());
+            for(size_t si=0;si<subs;si++){
+                const int from=si?s.subpathStarts[si]:0, to=si+1<subs?s.subpathStarts[si+1]:n;
+                strokeBegin(this, s.closed||si?GL_LINE_LOOP:GL_LINE_STRIP, se?s.strokeW:strokeW, se?s.strokeA:strokeA);
+                for(int vi=from;vi<to;vi++) strokeVertex(s.verts[vi].x,s.verts[vi].y,s.verts[vi].z);
+                strokeEnd();
+            }
             if(!se) restoreLighting();
         }
     }
@@ -8998,7 +9210,7 @@ void PImage::blend(const PImage& src, int sx, int sy, int sw, int sh, int dx, in
 bool PImage::save(const ::std::string& filename) const {
     if (width <= 0 || height <= 0 || (int)pixels.size() < width * height) return false;
     ::std::string fn = filename;
-    if (!fn.empty() && fn[0] != '/') {
+    if (!fn.empty() && !::std::filesystem::path(fn).is_absolute()) {
         ::std::string base = processingEnvironmentVariable("PROCESSING_SKETCH_PATH");
         if (!base.empty()) fn = base + "/" + fn;
     }

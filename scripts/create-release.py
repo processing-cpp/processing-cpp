@@ -282,7 +282,7 @@ def publish(version):
 
 # The libprocessing renderer's C library comes from this release of the fork
 # (llamasjc/libprocessing). Bump it when you tag a new fork release.
-LIBPROCESSING_TAG = "v0.0.8-fork.3"
+LIBPROCESSING_TAG = "v0.0.8-fork.4"
 
 WORKFLOWS = [
     "build-cache.yml",            # → cache/linux-x64, windows-x64, macos-*/

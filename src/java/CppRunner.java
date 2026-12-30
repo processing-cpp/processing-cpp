@@ -8,7 +8,8 @@ public class CppRunner {
   private final File           sketchFolder;
   private final File           runtimeDir;
   private final RunnerListener listener;
-  private       Process        process;
+  private volatile Process     process;
+  private volatile boolean     stopped;
   public CppRunner(File binary, File sketchFolder, File runtimeDir, RunnerListener listener) {
     this.binary       = binary;
     this.sketchFolder = sketchFolder;
@@ -23,27 +24,8 @@ public class CppRunner {
     binary.setExecutable(true);
     new Thread(() -> {
       try {
-        // On Windows, copy exe to sketch folder and run from there
-        // so DLLs copied alongside it are found
-        File exeToRun = binary;
-        String osName2 = System.getProperty("os.name","").toLowerCase();
-        if (osName2.contains("win")) {
-          File exeCopy = new File(sketchFolder, binary.getName());
-          try {
-            java.nio.file.Files.copy(binary.toPath(), exeCopy.toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            exeToRun = exeCopy;
-          } catch (Exception ignored) {}
-        }
-        ProcessBuilder pb;
-        if (System.getProperty("os.name","").toLowerCase().contains("mac")) {
-          // macOS: launch directly -- the .app bundle approach breaks stdio piping
-          // Just run the binary directly; modern macOS allows subprocess windows
-          // as long as the parent process has screen access (Processing does).
-          pb = new ProcessBuilder(exeToRun.getAbsolutePath());
-        } else {
-          pb = new ProcessBuilder(exeToRun.getAbsolutePath());
-        }
+        // It runs from the build folder, where the DLLs it needs were copied too
+        ProcessBuilder pb = new ProcessBuilder(binary.getAbsolutePath());
         pb.directory(sketchFolder);
         pb.redirectErrorStream(false);
         // Pass sketch folder so loadImage/loadStrings find data/ assets
@@ -52,7 +34,7 @@ public class CppRunner {
         if (osName.contains("win") && runtimeDir != null) {
           String existingPath = pb.environment().getOrDefault("PATH", "");
           StringBuilder winPath = new StringBuilder();
-          // Add sketch folder first (DLLs are copied here)
+          // DLLs a sketch brings along
           winPath.append(sketchFolder.getAbsolutePath()).append(";");
           // Add WinLibs portable gcc bin (compiler runtime DLLs)
           File portableBin = new File(System.getenv("APPDATA") + "\\CppMode\\gcc\\mingw64\\bin");
@@ -72,6 +54,7 @@ public class CppRunner {
           pb.environment().put("PROCESSING_MODE_PATH",
               runtimeDir.getParentFile().getAbsolutePath().replace('\\', '/'));
         process = pb.start();
+        if (stopped) process.destroyForcibly();   // Stop came before it had started
         Thread out = new Thread(() -> pipe(process.getInputStream(), System.out));
         Thread err = new Thread(() -> pipe(process.getErrorStream(), System.err));
         out.start();
@@ -79,8 +62,9 @@ public class CppRunner {
         int code = process.waitFor();
         out.join();
         err.join();
-        if (code != 0 && code != 137 && code != 143) listener.statusError(whyItStopped(code));
-        else           listener.statusNotice("Sketch finished.");
+        // stopped by the user: Windows reports that as code 1, like a failure
+        if (!stopped && code != 0 && code != 137 && code != 143) listener.statusError(whyItStopped(code));
+        else if (!stopped) listener.statusNotice("Sketch finished.");
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
       } catch (Exception e) {
@@ -98,6 +82,7 @@ public class CppRunner {
     };
   }
   public void stop() {
+    stopped = true;
     if (process != null && process.isAlive())
       process.destroyForcibly();
   }

@@ -38,31 +38,24 @@ public class CppExport {
     String os = System.getProperty("os.name","").toLowerCase();
     boolean isWin = os.contains("win");
 
-    // macOS cross-compile needs osxcross - not bundled
+    // on a Mac its own clang++ builds for both; elsewhere it takes osxcross
     if (t == ExportTarget.MACOS_X64 || t == ExportTarget.MACOS_ARM64)
-      return cmdExists(t.compiler);
+      return cmdExists(onMac() ? "clang++" : t.compiler);
 
     // Linux targets: need Linux/Mac to cross-compile
     if (!t.isWindows) {
-      if (t == ExportTarget.MACOS_X64 || t == ExportTarget.MACOS_ARM64)
-        return cmdExists(t.compiler);
       if (isWin) return false; // not available on Windows - need Linux machine
       if (muslToolchainInstalled(t)) return true;
       return cmdExists(t.compiler);
     }
 
     // Windows target
-    if (isWin) {
-      String[] msysPaths = {
-        "C:\\msys64\\mingw64\\bin\\g++.exe",
-        "C:\\msys2\\mingw64\\bin\\g++.exe",
-        System.getProperty("user.home") + "\\msys64\\mingw64\\bin\\g++.exe"
-      };
-      for (String p : msysPaths)
-        if (new java.io.File(p).exists()) return true;
-      return cmdExists("g++");
-    }
+    if (isWin) return new File(CppBuild.findGpp(true)).isAbsolute() || cmdExists("g++");  // the one Run uses
     return cmdExists(t.compiler);
+  }
+
+  private static boolean onMac() {
+    return System.getProperty("os.name", "").toLowerCase().contains("mac");
   }
 
   public enum ExportTarget {
@@ -105,7 +98,8 @@ public class CppExport {
       Process p = new ProcessBuilder(tool, "-id", "@rpath/" + dylib.getName(), dylib.getAbsolutePath())
         .redirectErrorStream(true).start();
       p.getInputStream().transferTo(System.out);
-      if (p.waitFor() != 0) System.err.println("[export] " + tool + " failed; the app may not find libprocessing");
+      if (p.waitFor() == 0) CppBuild.signForMac(dylib);
+      else System.err.println("[export] " + tool + " failed; the app may not find libprocessing");
     } catch (Exception e) {
       System.err.println("[export] no " + tool + " (" + e.getMessage() + "); the app may not find libprocessing");
     }
@@ -188,7 +182,7 @@ public class CppExport {
       }
     }
     switch (t) {
-      case WINDOWS_X64: return isWin ? "opens MSYS2 installer" : "pacman -S mingw-w64-gcc";
+      case WINDOWS_X64: return isWin ? "opens MSYS2 installer" : "installs MinGW";
       case LINUX_X64:   return "downloads ~50MB toolchain";
       case LINUX_ARM64: return "downloads ~100MB toolchain";
       case LINUX_ARM32: return "downloads ~100MB toolchain";
@@ -213,14 +207,16 @@ public class CppExport {
             javax.swing.JOptionPane.showMessageDialog(null,
               "<html><b>Opening MSYS2 download page.</b><br><br>" +
               "After installing MSYS2, open the MSYS2 terminal and run:<br><br>" +
-              "<code>pacman -S mingw-w64-x86_64-gcc mingw-w64-x86_64-glfw mingw-w64-x86_64-glew</code><br><br>" +
+              "<code>pacman -S mingw-w64-x86_64-gcc</code><br><br>" +
               "Then restart Processing and try again.</html>",
               "Install MSYS2", javax.swing.JOptionPane.INFORMATION_MESSAGE);
             return false;
           }
           cmd = cmdExists("yay")
-            ? "yay -S --noconfirm --needed mingw-w64-gcc mingw-w64-glfw mingw-w64-glew"
-            : "pkexec pacman -S --noconfirm --needed mingw-w64-gcc mingw-w64-glfw mingw-w64-glew";
+            ? "yay -S --noconfirm --needed mingw-w64-gcc"
+            : cmdExists("pacman") ? "pkexec pacman -S --noconfirm --needed mingw-w64-gcc"
+            : cmdExists("dnf") ? "pkexec dnf install -y mingw64-gcc-c++"
+            : "pkexec apt-get install -y g++-mingw-w64-x86-64-posix";
           break;
         case LINUX_X64:
         case LINUX_ARM64:
@@ -366,16 +362,10 @@ public class CppExport {
     String os = System.getProperty("os.name","").toLowerCase();
     boolean onWin = os.contains("win");
     if (onWin && t == ExportTarget.WINDOWS_X64) {
-      // Native Windows build - find MSYS2 g++
-      String compiler = "g++";
-      String[] msysPaths = {
-        "C:\\msys64\\mingw64\\bin\\g++.exe",
-        "C:\\msys2\\mingw64\\bin\\g++.exe",
-        System.getProperty("user.home") + "\\msys64\\mingw64\\bin\\g++.exe"
-      };
-      for (String p : msysPaths)
-        if (new File(p).exists()) { compiler = p; break; }
-      cmd.add(compiler);
+      cmd.add(CppBuild.findGpp(true));   // the one Run uses
+    } else if (onMac() && (t == ExportTarget.MACOS_X64 || t == ExportTarget.MACOS_ARM64)) {
+      cmd.add("clang++");
+      cmd.add("-arch"); cmd.add(t == ExportTarget.MACOS_ARM64 ? "arm64" : "x86_64");
     } else if (!t.isWindows && t != ExportTarget.MACOS_X64
                && t != ExportTarget.MACOS_ARM64) {
       // Linux targets: use bundled musl toolchain if available
@@ -388,10 +378,12 @@ public class CppExport {
     } else {
       cmd.add(t.compiler);
     }
-    cmd.add("-std=" + CppBuild.bestCppStd(t.compiler)); cmd.add("-O2");
+    cmd.add("-std=" + CppBuild.bestCppStd(cmd.get(0))); cmd.add("-O2");
     if (lpExport) {
       cmd.add("-DCPPMODE_BACKEND_LIBPROCESSING");
-      // its header folder first: macOS and Windows don't tell processing.h from Processing.h
+      // macOS and Windows don't tell processing.h from Processing.h: "Processing.h" is
+      // the mode's (-iquote), and <processing.h> libprocessing's, whose folder comes first
+      cmd.add("-iquote"); cmd.add(modeSrc);
       File inc = new File(lpLibDir, "include");
       if (!new File(inc, "processing.h").isFile()) inc = new File(runtimeDir.getParentFile(), "libs/linux-x64/libprocessing/include");
       cmd.add("-I" + inc.getAbsolutePath());
@@ -415,7 +407,11 @@ public class CppExport {
       cmd.add(modeSrc + "/Processing_defaults.cpp");
     }
     cmd.add("-I" + modeSrc);
+    // GLFW's and GLEW's headers come with the mode. Linux uses its own, which match its libraries
+    if (t.isWindows || t == ExportTarget.MACOS_X64 || t == ExportTarget.MACOS_ARM64)
+      cmd.add("-I" + CppBuild.bundledLibs(runtimeDir, "include").getAbsolutePath());
     cmd.add("-DPROCESSING_HAS_STB_IMAGE");
+    cmd.add("-DPROCESSING_HAS_STB_TRUETYPE");
     // Debug mode (and the website base URL used in error messages) are
     // both controlled by config/cppmode.properties, a single
     // consolidated file at the root of the CppMode folder (a sibling of
@@ -480,19 +476,19 @@ public class CppExport {
       boolean mac = t == ExportTarget.MACOS_X64 || t == ExportTarget.MACOS_ARM64;
       if (mac) setInstallName(t, lpCopy);   // @rpath, not the path it was built at
       cmd.add("-L" + dir.getAbsolutePath());
-      if (!t.isWindows) cmd.add(mac ? "-Wl,-rpath,@executable_path" : "-Wl,-rpath,$ORIGIN");
+      if (!t.isWindows && !mac) cmd.add("-Wl,-rpath,$ORIGIN");
       cmd.add("-lprocessing");
     }
-    ProcessBuilder pb = CppBuild.toolchainEnv(new ProcessBuilder(cmd));
-    pb.redirectErrorStream(true);
-    pb.directory(sketch.getFolder());
-    Process p = pb.start();
     StringBuilder log = new StringBuilder();
-    try (java.io.BufferedReader br = new java.io.BufferedReader(
-        new java.io.InputStreamReader(p.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
-      String line; while ((line=br.readLine())!=null) { System.out.println(line); log.append(line).append("\n"); }
+    int exit = runCompiler(cmd, sketch.getFolder(), log);
+    if (exit != 0 && cachedProcessingO.exists() && CppBuild.engineDoesNotFit(log)) {
+      // made by a g++ that this one can't work with: compile the engine along with the sketch
+      cmd.replaceAll(a -> a.equals(cachedProcessingO.getAbsolutePath()) ? modeSrc + "/Processing.cpp"
+                        : a.equals(cachedDefaultsO.getAbsolutePath()) ? modeSrc + "/Processing_defaults.cpp" : a);
+      exit = runCompiler(cmd, sketch.getFolder(), log);
     }
-    if (p.waitFor() != 0) throw new Exception(log.substring(0, Math.min(400, log.length())));
+    log.toString().lines().forEach(System.out::println);
+    if (exit != 0) throw new Exception(log.substring(0, Math.min(400, log.length())));
 
     // Copy data/ first: the AppImage and the Mac app pack it from here
     File data = new File(sketch.getFolder(), "data");
@@ -503,9 +499,16 @@ public class CppExport {
     if (fontSrc.exists()) copyFile(fontSrc, new File(dir, "ProcessingSansPro-Regular.ttf"));
 
     // Post-build
-    if (t.isWindows) { mkBat(dir, binName); } // no DLLs needed - statically linked
+    if (t.isWindows) {
+      copyWinDlls(dir);
+      if (lpExport) CppBuild.copyVcRuntime(dir);
+      mkBat(dir, binName);
+    }
     else if (t==ExportTarget.MACOS_X64 || t==ExportTarget.MACOS_ARM64) {
       mkAppBundle(dir, skName, binOut, iconPath);
+      File macLibs = CppBuild.bundledLibs(runtimeDir, "macos");
+      for (String lib : new String[]{"libglfw.3.dylib", "libGLEW.dylib"})   // the program looks for them next to it
+        copyFile(new File(macLibs, lib), new File(dir, skName + ".app/Contents/MacOS/" + lib));
       // the program sits in Contents/MacOS: libprocessing goes next to it there
       if (lpCopy != null) lpCopy.renameTo(new File(dir, skName + ".app/Contents/MacOS/" + lpCopy.getName()));
     }
@@ -514,6 +517,13 @@ public class CppExport {
       boolean madeAppImage = appImageWanted && mkAppImage(dir, binName, skName, iconPath, listener);
       if (!madeAppImage) mkSh(dir, binName); // fallback to run.sh
     }
+  }
+
+  private static int runCompiler(java.util.List<String> cmd, File dir, StringBuilder log) throws Exception {
+    Process p = CppBuild.toolchainEnv(new ProcessBuilder(cmd)).redirectErrorStream(true).directory(dir).start();
+    log.setLength(0);
+    log.append(new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+    return p.waitFor();
   }
 
   private void addLinuxFlags(java.util.List<String> cmd) {
@@ -558,6 +568,9 @@ public class CppExport {
     for (String r : roots) if (new File(r+(os.contains("win")?"\\lib":"/lib")).exists()) { root=r; break; }
     String sep = os.contains("win") ? "\\" : "/";
 
+    // the mode's own GLFW and GLEW first: no compiler has to come with them
+    cmd.add("-L" + CppBuild.bundledLibs(runtimeDir, "windows-x64").getAbsolutePath());
+
     // Include paths - add all that exist
     for (String inc : new String[]{root+sep+"include", root+sep+"include"+sep+"GL"})
       if (new File(inc).exists()) cmd.add("-I"+inc);
@@ -593,8 +606,9 @@ public class CppExport {
     cmd.add("-framework"); cmd.add("Cocoa");
     cmd.add("-framework"); cmd.add("IOKit");
     cmd.add("-framework"); cmd.add("CoreVideo");
+    CppBuild.addMacLibDirs(cmd, runtimeDir, true);
     cmd.add("-lglfw"); cmd.add("-lGLEW");
-    cmd.add("-mmacosx-version-min=11.0");
+    cmd.add("-mmacosx-version-min=13.3");   // Processing.h writes numbers with std::to_chars, which older ones lack
   }
 
   private void copyWinDlls(File dir) {
@@ -611,6 +625,10 @@ public class CppExport {
     };
     for (String dll : dlls) {
       File found = findFile(dll, searchRoots);
+      // g++'s own have to be the ones it builds for
+      File gcc = new File(CppBuild.findGpp(true)).getParentFile();
+      if (gcc != null && java.util.Arrays.asList(CppBuild.GCC_DLLS).contains(dll) && new File(gcc, dll).isFile())
+        found = new File(gcc, dll);
       if (found != null) {
         try { copyFile(found, new File(dir, dll)); System.out.println("[dll] copied " + dll); }
         catch (Exception e) { System.err.println("[dll] failed " + dll + ": " + e.getMessage()); }
@@ -769,23 +787,8 @@ public class CppExport {
   }
 
   private void installExportDeps(java.util.List<ExportTarget> targets, RunnerListener listener) {
-    boolean needsWin = targets.stream().anyMatch(t -> t.isWindows);
     boolean needsLinux = targets.stream().anyMatch(t ->
       t==ExportTarget.LINUX_X64||t==ExportTarget.LINUX_ARM64||t==ExportTarget.LINUX_ARM32);
-    if (needsWin) {
-      boolean glfwOk = new File("/usr/x86_64-w64-mingw32/lib/libglfw3.a").exists()
-                    || new File("/usr/x86_64-w64-mingw32/lib/libglfw3dll.a").exists();
-      boolean glewOk = new File("/usr/x86_64-w64-mingw32/include/GL/glew.h").exists();
-      if (!glfwOk || !glewOk) {
-        listener.statusNotice("Installing Windows cross-compile libs...");
-        try {
-          String cmd = cmdExists("yay")
-            ? "yay -S --noconfirm --needed mingw-w64-glfw mingw-w64-glew"
-            : "pkexec pacman -S --noconfirm --needed mingw-w64-glfw mingw-w64-glew";
-          new ProcessBuilder("bash","-c",cmd).inheritIO().start().waitFor();
-        } catch (Exception ignored) {}
-      }
-    }
     if (needsLinux) {
       // by the headers: Ubuntu keeps the libraries in a folder of their own, and
       // looking only in /usr/lib asked for the password on every export
@@ -881,8 +884,16 @@ public class CppExport {
         + "SELF=$(readlink -f \"$0\")\n"
         + "HERE=$(dirname \"$SELF\")\n"
         + "export PROCESSING_SKETCH_NAME=" + skName + "\n"
-        + "export PROCESSING_SKETCH_PATH=\"$HERE/usr/bin\"\n"
-        + "cd \"$HERE/usr/bin\"\n"
+        // What is inside an AppImage can't be written to, so saveFrame() and the like need the folder it
+        // is in. loadImage() and the like look there too, so stay inside if data/ wasn't kept next to it.
+        + "WORK=\"$HERE/usr/bin\"\n"
+        + "if [ -n \"$APPIMAGE\" ]; then\n"
+        + "  OUT=$(dirname \"$APPIMAGE\")\n"
+        + "  if [ -w \"$OUT\" ] && { [ -d \"$OUT/data\" ] || [ ! -d \"$HERE/usr/bin/data\" ]; }; then WORK=\"$OUT\"; fi\n"
+        + "fi\n"
+        + "export PROCESSING_MODE_PATH=\"$HERE/usr/bin\"\n"
+        + "export PROCESSING_SKETCH_PATH=\"$WORK\"\n"
+        + "cd \"$WORK\"\n"
         + "exec \"$HERE/usr/bin/" + skName + "\" \"$@\"\n";
       Files.write(appRun.toPath(), appRunContent.getBytes());
       appRun.setExecutable(true);

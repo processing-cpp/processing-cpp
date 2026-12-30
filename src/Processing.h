@@ -827,7 +827,8 @@ public:
     void mask(const PImage* m) { if (m) mask(*m); }
 
     // Destructor frees GPU texture
-    virtual ~PImage() { if (texID) glDeleteTextures(1, &texID); }
+    virtual ~PImage() { if (texID) glDeleteTextures(1, &texID); if (lp_image_id) freeLpImage(); }
+    void freeLpImage(); // libprocessing's copy of it; defined in Processing.cpp
 
     // Non-copyable (owns GPU resource -- use PImage* for assignment)
     PImage(const PImage&) = delete;
@@ -862,6 +863,7 @@ class PGraphics;
 // cppmode-pg-offscreen: libprocessing renderer hooks (return false in the OpenGL build)
 bool cppmodeLpBeginDraw(PGraphics* pg);
 bool cppmodeLpEndDraw(PGraphics* pg);
+void cppmodeGlTarget(PGraphics* pg);  // what camera() and perspective() work on; null for the canvas
 class PGraphics : public PImage {
 public:
     GLuint fbo = 0; // framebuffer object
@@ -1118,6 +1120,7 @@ public:
 
 
     ~PGraphics() {
+        lp_image_id = 0;   // its canvas, not a copy of its pixels for ~PImage to free
         // Defensive cleanup: a PGraphics can be destroyed (via delete, or
         // by going out of scope) while its beginDraw() was never matched
         // with an endDraw() -- e.g. "pg = createGraphics(...)" reassigns
@@ -5641,7 +5644,7 @@ struct PApplet {
     ProcessingBackend* _backend = nullptr;
     bool  mouseInWindow = false;
     bool  is3DMode = false;
-    int   sphereRes = 48;
+    int   sphereRes = 30, sphereResV = 30;  // around, and from top to bottom
     int   curveDetailVal = 20;
     float curveTightnessVal = 0.0f;
     int   bezierDetailVal = 60;
@@ -5761,6 +5764,9 @@ protected:
     void setStrokeFromColor(color c);
     void applyDefaultCamera();
     void applyStandardModelview();
+    void applyStandardProjection();
+    void takeStyle(PShape& s);
+    void glResetMatrix();
     void captureStyle(Style& s);
     void restoreStyle(const Style& s);
     void initPhongShader();
@@ -5969,6 +5975,7 @@ inline void PGraphics::beginDraw() {
         glTranslatef(0.0f, -(float)height, 0.0f);
     }
     active = true;
+    cppmodeGlTarget(this);
     {
         GLint vp[4]; glGetIntegerv(GL_VIEWPORT, vp);
         double mv[16], proj[16];
@@ -6091,24 +6098,8 @@ inline void PGraphics::_endDrawImpl() {
         p->g_textAlignX=_savedMainStyle.g_textAlignX; p->g_textAlignY=_savedMainStyle.g_textAlignY;
         p->g_textLeading=_savedMainStyle.g_textLeading;
     }
-    glViewport(savedViewport[0],savedViewport[1],savedViewport[2],savedViewport[3]);
-    glMatrixMode(GL_PROJECTION);glLoadIdentity();
-    // BUG FIX: savedViewport[2]/[3] are FRAMEBUFFER PIXEL dimensions
-    // (fbW/fbH), captured via glGetIntegerv(GL_VIEWPORT,...) -- correct
-    // for restoring the viewport itself, but WRONG for glOrtho. The main
-    // render loop deliberately uses fbW/fbH for glViewport but
-    // logicalW/logicalH for glOrtho specifically so sketch coordinates
-    // map 1:1 regardless of HiDPI/Retina display scaling (see the
-    // matching comment in PApplet::run()). Using savedViewport's pixel
-    // dimensions for glOrtho here made every main-canvas draw call after
-    // endDraw() appear at the wrong scale/position on any HiDPI display.
-    if (PApplet::g_papplet) {
-        auto* p = PApplet::g_papplet;
-        glOrtho(0, p->logicalW, p->logicalH, 0, -1, 1);
-    } else {
-        glOrtho(0, savedViewport[2], savedViewport[3], 0, -1, 1);
-    }
-    glMatrixMode(GL_MODELVIEW);glLoadIdentity();
+    // The canvas's own projection and matrix came back with the glPopMatrix() calls above
+    cppmodeGlTarget(nullptr);
 }
 inline void PGraphics::background(float g)                          { if(PApplet::g_papplet) PApplet::g_papplet->background(g); }
 inline void PGraphics::background(float r, float g2, float b)       { if(PApplet::g_papplet) PApplet::g_papplet->background(r,g2,b,255); }

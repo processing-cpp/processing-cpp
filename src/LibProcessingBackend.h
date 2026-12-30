@@ -22,19 +22,28 @@ static inline Color lp_rgba(float r, float g, float b, float a) {
 #include <vector>
 #include <cstdint>
 #include <cstddef>
+// names in __asm__ are the linker's: macOS puts a _ in front of C ones
+#ifdef __APPLE__
+#define CPPMODE_C_NAME "_"
+#else
+#define CPPMODE_C_NAME ""
+#endif
 // cppmode-pg-offscreen: entry points the bundled header may not declare yet
 extern "C" uint64_t processing_surface_create_offscreen(uint32_t width, uint32_t height, float scale_factor);
 struct CppLpColor { float c1, c2, c3, a; uint8_t space; };  // same layout as libprocessing's Color
 extern "C" void cppmode_lp_graphics_readback(uint64_t graphics_id, CppLpColor* buffer, size_t buffer_len)
-    __asm__("processing_graphics_readback");
+    __asm__(CPPMODE_C_NAME "processing_graphics_readback");
 extern "C" void cppmode_lp_graphics_update(uint64_t graphics_id, const CppLpColor* buffer, size_t buffer_len)
-    __asm__("processing_graphics_update");
+    __asm__(CPPMODE_C_NAME "processing_graphics_update");
 
 // Counts every call that may change a canvas, so get() can tell if its last look still holds
 inline ::std::uint64_t lpCalls = 0;
+// Whether shapes are waiting for the next flush
+inline bool lpDrawn = false;
+inline bool lpLightsUsed = false;  // drawn since the lights last changed: they need other materials now
 // BEGIN CPPMODE COUNTED CALLS (generated)
 #define processing_apply_matrix(...) (++lpCalls, processing_apply_matrix(__VA_ARGS__))
-#define processing_arc(...) (++lpCalls, processing_arc(__VA_ARGS__))
+#define processing_arc(...) (++lpCalls, lpDrawn = lpLightsUsed = true, processing_arc(__VA_ARGS__))
 #define processing_background_color(...) (++lpCalls, processing_background_color(__VA_ARGS__))
 #define processing_background_image(...) (++lpCalls, processing_background_image(__VA_ARGS__))
 #define processing_begin_contour(...) (++lpCalls, processing_begin_contour(__VA_ARGS__))
@@ -42,18 +51,18 @@ inline ::std::uint64_t lpCalls = 0;
 #define processing_begin_shape(...) (++lpCalls, processing_begin_shape(__VA_ARGS__))
 #define processing_bezier_vertex(...) (++lpCalls, processing_bezier_vertex(__VA_ARGS__))
 #define processing_camera(...) (++lpCalls, processing_camera(__VA_ARGS__))
-#define processing_circle(...) (++lpCalls, processing_circle(__VA_ARGS__))
+#define processing_circle(...) (++lpCalls, lpDrawn = lpLightsUsed = true, processing_circle(__VA_ARGS__))
 #define processing_clear(...) (++lpCalls, processing_clear(__VA_ARGS__))
 #define processing_clip(...) (++lpCalls, processing_clip(__VA_ARGS__))
 #define processing_color_mode(...) (++lpCalls, processing_color_mode(__VA_ARGS__))
 #define processing_create_font(...) (++lpCalls, processing_create_font(__VA_ARGS__))
 #define processing_cursor(...) (++lpCalls, processing_cursor(__VA_ARGS__))
 #define processing_depth_test(...) (++lpCalls, processing_depth_test(__VA_ARGS__))
-#define processing_ellipse(...) (++lpCalls, processing_ellipse(__VA_ARGS__))
+#define processing_ellipse(...) (++lpCalls, lpDrawn = lpLightsUsed = true, processing_ellipse(__VA_ARGS__))
 #define processing_ellipse_mode(...) (++lpCalls, processing_ellipse_mode(__VA_ARGS__))
 #define processing_end_contour(...) (++lpCalls, processing_end_contour(__VA_ARGS__))
 #define processing_end_draw(...) (++lpCalls, processing_end_draw(__VA_ARGS__))
-#define processing_end_shape(...) (++lpCalls, processing_end_shape(__VA_ARGS__))
+#define processing_end_shape(...) (++lpCalls, lpDrawn = lpLightsUsed = true, processing_end_shape(__VA_ARGS__))
 #define processing_exit(...) (++lpCalls, processing_exit(__VA_ARGS__))
 #define processing_filter_blur(...) (++lpCalls, processing_filter_blur(__VA_ARGS__))
 #define processing_filter_create(...) (++lpCalls, processing_filter_create(__VA_ARGS__))
@@ -71,7 +80,6 @@ inline ::std::uint64_t lpCalls = 0;
 #define processing_geometry_destroy(...) (++lpCalls, processing_geometry_destroy(__VA_ARGS__))
 #define processing_geometry_index(...) (++lpCalls, processing_geometry_index(__VA_ARGS__))
 #define processing_geometry_normal(...) (++lpCalls, processing_geometry_normal(__VA_ARGS__))
-#define processing_geometry_sphere(...) (++lpCalls, processing_geometry_sphere(__VA_ARGS__))
 #define processing_geometry_uv(...) (++lpCalls, processing_geometry_uv(__VA_ARGS__))
 #define processing_geometry_vertex(...) (++lpCalls, processing_geometry_vertex(__VA_ARGS__))
 #define processing_get_matrix(...) (++lpCalls, processing_get_matrix(__VA_ARGS__))
@@ -82,11 +90,11 @@ inline ::std::uint64_t lpCalls = 0;
 #define processing_graphics_set(...) (++lpCalls, processing_graphics_set(__VA_ARGS__))
 #define processing_graphics_set_msaa(...) (++lpCalls, processing_graphics_set_msaa(__VA_ARGS__))
 #define processing_graphics_update_region(...) (++lpCalls, processing_graphics_update_region(__VA_ARGS__))
-#define processing_image(...) (++lpCalls, processing_image(__VA_ARGS__))
+#define processing_image(...) (++lpCalls, lpDrawn = lpLightsUsed = true, processing_image(__VA_ARGS__))
 #define processing_image_create(...) (++lpCalls, processing_image_create(__VA_ARGS__))
 #define processing_image_load(...) (++lpCalls, processing_image_load(__VA_ARGS__))
-#define processing_image_region(...) (++lpCalls, processing_image_region(__VA_ARGS__))
-#define processing_image_scaled(...) (++lpCalls, processing_image_scaled(__VA_ARGS__))
+#define processing_image_region(...) (++lpCalls, lpDrawn = lpLightsUsed = true, processing_image_region(__VA_ARGS__))
+#define processing_image_scaled(...) (++lpCalls, lpDrawn = lpLightsUsed = true, processing_image_scaled(__VA_ARGS__))
 #define processing_image_set_sampler(...) (++lpCalls, processing_image_set_sampler(__VA_ARGS__))
 #define processing_init(...) (++lpCalls, processing_init(__VA_ARGS__))
 #define processing_input_char(...) (++lpCalls, processing_input_char(__VA_ARGS__))
@@ -101,7 +109,7 @@ inline ::std::uint64_t lpCalls = 0;
 #define processing_key_is_pressed(...) (++lpCalls, processing_key_is_pressed(__VA_ARGS__))
 #define processing_light_destroy(...) (++lpCalls, processing_light_destroy(__VA_ARGS__))
 #define processing_light_set_ambient(...) (++lpCalls, processing_light_set_ambient(__VA_ARGS__))
-#define processing_line(...) (++lpCalls, processing_line(__VA_ARGS__))
+#define processing_line(...) (++lpCalls, lpDrawn = lpLightsUsed = true, processing_line(__VA_ARGS__))
 #define processing_load_font(...) (++lpCalls, processing_load_font(__VA_ARGS__))
 #define processing_material(...) (++lpCalls, processing_material(__VA_ARGS__))
 #define processing_material_create_custom(...) (++lpCalls, processing_material_create_custom(__VA_ARGS__))
@@ -113,7 +121,7 @@ inline ::std::uint64_t lpCalls = 0;
 #define processing_material_set_texture(...) (++lpCalls, processing_material_set_texture(__VA_ARGS__))
 #define processing_material_set_unlit(...) (++lpCalls, processing_material_set_unlit(__VA_ARGS__))
 #define processing_mode_3d(...) (++lpCalls, processing_mode_3d(__VA_ARGS__))
-#define processing_model(...) (++lpCalls, processing_model(__VA_ARGS__))
+#define processing_model(...) (++lpCalls, lpDrawn = lpLightsUsed = true, processing_model(__VA_ARGS__))
 #define processing_model_x(...) (++lpCalls, processing_model_x(__VA_ARGS__))
 #define processing_model_y(...) (++lpCalls, processing_model_y(__VA_ARGS__))
 #define processing_model_z(...) (++lpCalls, processing_model_z(__VA_ARGS__))
@@ -131,13 +139,13 @@ inline ::std::uint64_t lpCalls = 0;
 #define processing_perspective(...) (++lpCalls, processing_perspective(__VA_ARGS__))
 #define processing_pmouse_x(...) (++lpCalls, processing_pmouse_x(__VA_ARGS__))
 #define processing_pmouse_y(...) (++lpCalls, processing_pmouse_y(__VA_ARGS__))
-#define processing_point(...) (++lpCalls, processing_point(__VA_ARGS__))
+#define processing_point(...) (++lpCalls, lpDrawn = lpLightsUsed = true, processing_point(__VA_ARGS__))
 #define processing_pop_matrix(...) (++lpCalls, processing_pop_matrix(__VA_ARGS__))
 #define processing_pop_style(...) (++lpCalls, processing_pop_style(__VA_ARGS__))
 #define processing_push_matrix(...) (++lpCalls, processing_push_matrix(__VA_ARGS__))
 #define processing_push_style(...) (++lpCalls, processing_push_style(__VA_ARGS__))
-#define processing_quad(...) (++lpCalls, processing_quad(__VA_ARGS__))
-#define processing_rect(...) (++lpCalls, processing_rect(__VA_ARGS__))
+#define processing_quad(...) (++lpCalls, lpDrawn = lpLightsUsed = true, processing_quad(__VA_ARGS__))
+#define processing_rect(...) (++lpCalls, lpDrawn = lpLightsUsed = true, processing_rect(__VA_ARGS__))
 #define processing_rect_mode(...) (++lpCalls, processing_rect_mode(__VA_ARGS__))
 #define processing_reset_material(...) (++lpCalls, processing_reset_material(__VA_ARGS__))
 #define processing_reset_matrix(...) (++lpCalls, processing_reset_matrix(__VA_ARGS__))
@@ -161,15 +169,15 @@ inline ::std::uint64_t lpCalls = 0;
 #define processing_shader_set_vec4(...) (++lpCalls, processing_shader_set_vec4(__VA_ARGS__))
 #define processing_shear_x(...) (++lpCalls, processing_shear_x(__VA_ARGS__))
 #define processing_shear_y(...) (++lpCalls, processing_shear_y(__VA_ARGS__))
-#define processing_square(...) (++lpCalls, processing_square(__VA_ARGS__))
+#define processing_square(...) (++lpCalls, lpDrawn = lpLightsUsed = true, processing_square(__VA_ARGS__))
 #define processing_surface_create(...) (++lpCalls, processing_surface_create(__VA_ARGS__))
 #define processing_surface_create_offscreen(...) (++lpCalls, processing_surface_create_offscreen(__VA_ARGS__))
 #define processing_surface_destroy(...) (++lpCalls, processing_surface_destroy(__VA_ARGS__))
 #define processing_surface_resize(...) (++lpCalls, processing_surface_resize(__VA_ARGS__))
-#define processing_text(...) (++lpCalls, processing_text(__VA_ARGS__))
+#define processing_text(...) (++lpCalls, lpDrawn = lpLightsUsed = true, processing_text(__VA_ARGS__))
 #define processing_text_align(...) (++lpCalls, processing_text_align(__VA_ARGS__))
 #define processing_text_ascent(...) (++lpCalls, processing_text_ascent(__VA_ARGS__))
-#define processing_text_box(...) (++lpCalls, processing_text_box(__VA_ARGS__))
+#define processing_text_box(...) (++lpCalls, lpDrawn = lpLightsUsed = true, processing_text_box(__VA_ARGS__))
 #define processing_text_descent(...) (++lpCalls, processing_text_descent(__VA_ARGS__))
 #define processing_text_font(...) (++lpCalls, processing_text_font(__VA_ARGS__))
 #define processing_text_leading(...) (++lpCalls, processing_text_leading(__VA_ARGS__))
@@ -177,21 +185,23 @@ inline ::std::uint64_t lpCalls = 0;
 #define processing_text_width(...) (++lpCalls, processing_text_width(__VA_ARGS__))
 #define processing_tint(...) (++lpCalls, processing_tint(__VA_ARGS__))
 #define processing_translate(...) (++lpCalls, processing_translate(__VA_ARGS__))
-#define processing_triangle(...) (++lpCalls, processing_triangle(__VA_ARGS__))
+#define processing_triangle(...) (++lpCalls, lpDrawn = lpLightsUsed = true, processing_triangle(__VA_ARGS__))
 #define processing_vertex(...) (++lpCalls, processing_vertex(__VA_ARGS__))
 // END CPPMODE COUNTED CALLS
 #ifndef _WIN32
 #include <dlfcn.h>
 #endif
 // Settings that only newer engines have, looked up by name so that older ones still work
-static inline void cppmode_lp_set(const char* name, bool on) {
+static inline void* cppmode_lp_find(const char* name) {
 #ifdef _WIN32
     HMODULE lib = GetModuleHandleA("processing.dll");
-    void* f = lib ? (void*)GetProcAddress(lib, name) : nullptr;
+    return lib ? (void*)GetProcAddress(lib, name) : nullptr;
 #else
-    void* f = dlsym(RTLD_DEFAULT, name);
+    return dlsym(RTLD_DEFAULT, name);
 #endif
-    if (f) ((void (*)(bool))f)(on);
+}
+static inline void cppmode_lp_set(const char* name, bool on) {
+    if (void* f = cppmode_lp_find(name)) ((void (*)(bool))f)(on);
 }
 
 class LibProcessingBackend final : public ProcessingBackend {
@@ -223,6 +233,7 @@ public:
         // remove_bloom drops both and keeps the float texture.
         processing_graphics_remove_bloom(_graphics_id);
         processing_color_mode(_graphics_id, 0 /* sRGB */, 1.0f, 1.0f, 1.0f, 1.0f);  // we send 0..1
+        processing_set_stroke_join(_graphics_id, 1 /* MITER, as in Java */);
         {   // default font so text() works without textFont()
             uint64_t font = 0;
             {   // Same default font as Java mode: Processing Sans Pro, shipped in CppMode/fonts
@@ -263,9 +274,12 @@ public:
 
     // Frame
     bool poll_events() override { return true; }  // end_draw() runs the update
-    void begin_draw()  override { model_reset_frame(); /* cppmode-lightxform */ processing_begin_draw(_graphics_id);  check("begin_draw"); _drawing = true; }
+    void begin_draw()  override { model_reset_frame(); /* cppmode-lightxform */ processing_begin_draw(_graphics_id);  check("begin_draw"); _drawing = true; lpDrawn = false; }
     void end_draw()    override { processing_end_draw(_graphics_id);    check("end_draw");   _drawing = false; }
-    void flush()       override { processing_flush(_graphics_id); }
+    void flush()       override { processing_flush(_graphics_id); lpDrawn = false; }
+    // The engine draws everything since the last flush with the newest camera, so shapes that
+    // came before a change of camera go off first
+    void new_view() { if (lpDrawn) flush(); }
 
     // Color
     void background(float r, float g, float b, float a) override {
@@ -407,9 +421,25 @@ public:
     void sphere(float r) override {
         auto key = ::std::make_pair(_sphU, _sphV);
         auto it = _unitSpheres.find(key);
-        uint64_t geo = it != _unitSpheres.end() ? it->second
-                     : (_unitSpheres[key] = processing_geometry_sphere(1, (uint32_t)_sphU, (uint32_t)_sphV));
+        uint64_t geo = it != _unitSpheres.end() ? it->second : (_unitSpheres[key] = unit_sphere());
         push_matrix(); scale(r, r, r); processing_model(_graphics_id, geo); pop_matrix();
+    }
+    // Java's sphere: the poles are at the top and bottom, and the outlines run along its triangles
+    uint64_t unit_sphere() {
+        const uint64_t geo = processing_geometry_create(3 /* triangles */);
+        for (int i = 0; i <= _sphV; i++) for (int j = 0; j < _sphU; j++) {
+            const float a = 3.14159265f * i / _sphV, b = 6.28318531f * j / _sphU;
+            const float x = ::std::sin(a) * ::std::cos(b), y = ::std::cos(a), z = ::std::sin(a) * ::std::sin(b);
+            processing_geometry_normal(geo, x, y, z);
+            processing_geometry_color(geo, 1, 1, 1, 1);
+            processing_geometry_vertex(geo, x, y, z);
+        }
+        for (int i = 1; i <= _sphV; i++) for (int j = 0; j < _sphU; j++) {
+            const uint32_t a = i * _sphU + j, b = i * _sphU + (j + 1) % _sphU, c = a - _sphU, d = b - _sphU;
+            if (i > 1)     for (uint32_t k : {a, c, d}) processing_geometry_index(geo, k);
+            if (i < _sphV) for (uint32_t k : {a, d, b}) processing_geometry_index(geo, k);
+        }
+        return geo;
     }
     uint64_t _unitBox = 0;
     ::std::map<::std::pair<int, int>, uint64_t> _unitSpheres;
@@ -516,8 +546,11 @@ public:
     // ---- cppmode-pg-offscreen: createGraphics() and saveFrame() ----
     uint64_t _cpp_default_font = 0;
     uint64_t _cpp_saved_gid    = 0;
+    ::std::vector<::std::array<float, 16>> _mstackMain;  // the canvas's own, between pg.beginDraw() and pg.endDraw()
+    float _mMain[16] = {};
+    bool _drawnMain = false;
     // pg.beginDraw(): make the offscreen canvas on first use, then send all drawing to it
-    bool cpp_pg_begin(int w, int h, uint64_t& surf, uint64_t& gid) {
+    bool cpp_pg_begin(int w, int h, bool is3D, uint64_t& surf, uint64_t& gid) {
         if (w <= 0 || h <= 0) return false;
         const bool fresh = !gid;
         if (fresh) {
@@ -526,11 +559,17 @@ public:
             gid = processing_graphics_create(surf, (uint32_t)w, (uint32_t)h);
             check("processing_graphics_create (offscreen)");
             processing_color_mode(gid, 0, 1.0f, 1.0f, 1.0f, 1.0f);
+            processing_set_stroke_join(gid, 1);
             if (_cpp_default_font) processing_text_font(gid, _cpp_default_font);
             processing_text_size(gid, 12.0f);
+            if (is3D) processing_mode_3d(gid);
         }
         _cpp_saved_gid = _graphics_id;
         _graphics_id = gid;
+        // a buffer has a matrix of its own
+        _mstackMain = _mstack; for (int i = 0; i < 16; i++) _mMain[i] = _m[i];
+        model_reset_frame();
+        _drawnMain = lpDrawn; lpDrawn = false;
         processing_begin_draw(gid); check("begin_draw (offscreen)");
         if (fresh) clear();  // like Java, see-through until the sketch draws on it
         return true;
@@ -538,7 +577,11 @@ public:
     // pg.endDraw(): finish the offscreen frame and go back to the window
     void cpp_pg_end(uint64_t gid) {
         processing_end_draw(gid); check("end_draw (offscreen)");
-        if (_cpp_saved_gid) _graphics_id = _cpp_saved_gid;
+        if (_cpp_saved_gid) {
+            _graphics_id = _cpp_saved_gid;
+            _mstack = _mstackMain; for (int i = 0; i < 16; i++) _m[i] = _mMain[i];
+            lpDrawn = _drawnMain;
+        }
         _cpp_saved_gid = 0;
     }
     // cppmode-pg-v5: read any canvas back as ARGB (Processing's pixel layout), top row first

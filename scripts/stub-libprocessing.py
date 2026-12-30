@@ -28,9 +28,11 @@ lp = p.with_name("LibProcessingBackend.h")
 b = lp.read_text()
 BEGIN, END = "// BEGIN CPPMODE COUNTED CALLS (generated)\n", "// END CPPMODE COUNTED CALLS\n"
 code = b[b.index(END):]
+DRAWS = {"processing_" + n for n in ("arc", "circle", "ellipse", "end_shape", "image", "image_region", "image_scaled", "line",
+                                     "model", "point", "quad", "rect", "square", "text", "text_box", "triangle")}
 READS = {"processing_graphics_readback", "processing_check_error"}
 calls = sorted(set(re.findall(r"\b(processing_[a-z0-9_]+)\s*\(", code + s)) - READS)
 b = b[:b.index(BEGIN)] + BEGIN + "".join(
-    f"#define {n}(...) (++lpCalls, {n}(__VA_ARGS__))\n" for n in calls) + code
+    f"#define {n}(...) (++lpCalls, {'lpDrawn = lpLightsUsed = true, ' if n in DRAWS else ''}{n}(__VA_ARGS__))\n" for n in calls) + code
 lp.write_text(b)
 print(f"stub-libprocessing: {len(calls)} counted calls for the libprocessing build")
