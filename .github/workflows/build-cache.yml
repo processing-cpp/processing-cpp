@@ -93,13 +93,14 @@ jobs:
         shell: bash
         run: |
           curl -fL --retry 5 -o winlibs.zip https://github.com/brechtsanders/winlibs_mingw/releases/download/14.2.0posix-19.1.1-12.0.0-ucrt-r2/winlibs-x86_64-posix-seh-gcc-14.2.0-mingw-w64ucrt-12.0.0-r2.zip
-          unzip -q winlibs.zip -d winlibs
-          cygpath -w "$PWD/winlibs/mingw64/bin" >> "$GITHUB_PATH"
+          # the bash on GitHub's Windows machines has no unzip
+          mkdir winlibs
+          7z x -y -owinlibs winlibs.zip > /dev/null || /c/Windows/System32/tar.exe -xf winlibs.zip -C winlibs
+          winlibs/mingw64/bin/g++ --version
 
       - name: Bundle gcc runtime DLLs
         shell: bash
         run: |
-          g++ --version
           mkdir -p libs/windows-x64
           for d in libgcc_s_seh-1 libstdc++-6 libwinpthread-1; do cp winlibs/mingw64/bin/$d.dll libs/windows-x64/; done
       - name: Upload gcc runtime DLLs
@@ -115,6 +116,7 @@ jobs:
           # Download GLEW 2.3.1 headers to match bundled DLL
           curl -L https://github.com/nigels-com/glew/releases/download/glew-2.3.1/glew-2.3.1.tgz -o glew.tgz
           tar xf glew.tgz
+          export PATH="$PWD/winlibs/mingw64/bin:$PATH"  # first, so g++ finds its own DLLs
           CFLAGS="-std=c++2c -O2 -march=x86-64"
           LFLAGS="-static-libgcc -static-libstdc++"
           DEFS="-DPROCESSING_HAS_STB_IMAGE -DPROCESSING_HAS_STB_TRUETYPE"
@@ -142,6 +144,7 @@ jobs:
       - name: Build libprocessing cache
         shell: bash
         run: |
+          export PATH="$PWD/winlibs/mingw64/bin:$PATH"
           D=cache/windows-x64-libprocessing; mkdir -p "$D"
           H=libs/windows-x64/libprocessing/include
           [ -f "$H/processing.h" ] || H=libs/linux-x64/libprocessing/include
